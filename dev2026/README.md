@@ -1,8 +1,10 @@
 # dev2026/ — GEBCO_2026 conversion + verification tooling
 
 Offline tooling used to upgrade the production API from `GEBCO_2023_sub_ice_topo.zarr`
-to `GEBCO_2026_sub_ice_topo.zarr`. Lives in its own `uv` venv so it doesn't
-touch the production Pipenv (`../Pipfile`).
+to `GEBCO_2026_sub_ice_topo.zarr`. Lives in its own `uv` project
+(`dev2026/pyproject.toml` + `dev2026/uv.lock`, Python 3.13) so it never
+touches the production runtime, which is the root `uv`-managed `.venv` on
+Python 3.11 (`../pyproject.toml` + `../uv.lock`).
 
 For the latest verification run with reproducible commands, see
 [`TESTING.md`](./TESTING.md). For project-wide handover info aimed at AI
@@ -25,6 +27,8 @@ dev2026/
 │   ├── verify_api_vs_netcdf.py    # gebco_app code path ↔ NetCDF byte-equal
 │   ├── compare_old_new_api.py     # 2023 API vs 2026 API value diff distribution
 │   └── benchmark_old_new_api.py   # 2023 API vs 2026 API per-point latency
+│   ├── api_compare_v054_vs_v052.py
+│   │                              # live public-endpoint A/B harness
 │   ├── verify_polygon_meridian.py # polygon-MASK consistency + cross-meridian
 │   │                              #   line tests (full resolution, no sample=5;
 │   │                              #   polars-free, runnable in lean envs)
@@ -238,30 +242,61 @@ T1 2304 rows P95=155 m / T4 1152 rows P95=195 m.
 > meaningful consistency signal.
 >
 > **Shapely 2 in production code.** `src/polyhandler.py` now uses native
+
+### 8. Live public A/B (api.odb vs ecodata)
+
+When you need to compare the deployed v0.5.4+ public site against the
+older ecodata deployment, use:
+
+```bash
+cd ~/proj/gebco
+uv run python dev2026/scripts/api_compare_v054_vs_v052.py
+```
+
+The filename is historical; the harness now acts as a **generic public
+endpoint A/B smoke** between `api.odb.ntu.edu.tw` and
+`ecodata.odb.ntu.edu.tw`. It keeps payloads intentionally small and
+focuses on the cases that exercise H2 / H3 / H9 / W2-B / v0.5.5 line
+sparse-read behaviour most directly.
 > Shapely 2 APIs, so polygon endpoint regression in (b) no longer depends on
 > a `pygeos` shim. Keep production dependencies aligned with that design:
 > `pygeos` should stay out of the runtime env.
 
 ## What stays out of scope (intentionally)
 
-* `../Pipfile` / `../requirements.txt` are **not** modified — production
-  runtime stays on Python 3.11 + zarr 2.18.6 + Pipenv. The dev2026 venv exists
-  so we can use Python 3.13 + uv for writing without touching production.
+* `../Pipfile`, `../Pipfile.lock` and `../requirements.txt` are **archived,
+  unsupported historical files** from the pre-v0.5.1 Pipenv/pip era. They are
+  not maintained, synchronized or tested, and are already stale. The only
+  supported production runtime is the root `uv`-managed `.venv` on Python
+  3.11, built from `../pyproject.toml` + `../uv.lock`; never bootstrap a
+  production env from them. The dev2026 venv exists so we can use Python
+  3.13 + uv for writing without touching that runtime. See
+  `../AGENTS.md` -> "Dependency workflow — uv only".
 * The old `../dev/read_gebco_raw01.ipynb` is kept verbatim as the historical
   record of the 2022→2023 upgrade. New releases get a new directory (this
   one), not edits to the old one.
 * `../README.md` is end-user facing and only gets touched once the release
   ships.
 
-## Production deployment notes (v0.5.1 staging plan)
+## Production deployment notes
 
 The production deployment path is now:
 
 ```bash
 cd ..
-uv sync --python 3.11
-./scripts/install_polars_variant.sh auto
+"$HOME/.local/bin/uv" sync --frozen --python 3.11
+UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
 ```
+
+> **Non-interactive SSH may not find `uv`.** `uv` lives in `~/.local/bin`,
+> which a non-interactive `ssh host '<command>'` PATH often omits, so the
+> commands above fail with `uv: command not found` even though they work in
+> an interactive login shell. Call it by absolute path, or export it once:
+>
+> ```bash
+> "$HOME/.local/bin/uv" sync --frozen --python 3.11
+> UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
+> ```
 
 Why the second step exists:
 
@@ -287,7 +322,7 @@ POLARS_PACKAGE=polars-lts-cpu ./scripts/install_polars_variant.sh
 POLARS_VERSION=1.26.0 ./scripts/install_polars_variant.sh auto
 ```
 
-### VM37 no-downtime staging recipe
+### Historical VM37 no-downtime staging recipe
 
 To avoid touching the live `pm2` process (`gebco` on `127.0.0.1:8013`),
 stage the upgrade in a separate checkout and run a loopback-only test port:
@@ -347,24 +382,41 @@ PY
 ```
 
 VM37 staging was verified this way on `2026-05-26` without restarting `pm2`
-or touching `127.0.0.1:8013`. After acceptance, production was normalised
-back to the root checkout on `main` (`~/python/gebco`) on `2026-05-27`.
+or touching `127.0.0.1:8013`. This section is kept as the historical
+cutover recipe; current production no longer serves from `.stage_v051`.
 
 ### Confirm which gebco pm2 is running
 
 On VM37, the quickest check is:
 
 ```bash
-pm2 describe gebco | egrep 'exec cwd|script path|script args|revision|branch'
+"$HOME/.npm-global/lib/node_modules/pm2/bin/pm2" describe gebco | egrep 'exec cwd|script path|script args|revision|branch'
 ```
 
-If current production has already been normalised after cutover, expect:
+The non-interactive SSH shell may not include `uv` or `pm2` in `PATH`; use
+the explicit paths shown here for remote commands.
+
+For the current production runtime, expect:
 
 * `exec cwd` under `~/python/gebco`
 * `script args` containing `./.venv/bin/gunicorn`
-* `branch = main`
+* `branch = gebco_2026_perf_v054`
 
-If you instead see `.stage_v051`, you're looking at the temporary staging
-checkout used during the GEBCO_2026 cutover. In either case, seeing
-`./.venv/bin/gunicorn` means `pm2` is serving the new root-`uv` runtime, not
-the legacy pyenv-based gunicorn.
+> **Do not trust the `revision` field.** On VM34 `pm2 describe` still reports
+> `ad4179c` while the repo, the running process and the API all agree on
+> `865a794` (audited `2026-12-24`). Verify the revision from repo `HEAD` plus
+> the process cwd/executable plus API behaviour instead. VM34 also runs PM2
+> daemon `6.0.14` against CLI `5.3.0` and may print a "process list
+> unsynchronized" warning; do **not** run `pm2 update` or `pm2 save` to clear
+> it on a live VM. `AGENTS.md` -> "Current deploy reality" is the authority
+> for deployed state.
+
+If you instead see `.stage_v051`, `.stage_v054` (VM37) or `.stage_v055`
+(VM34), you're looking at an unused historical staging checkout — none of
+them is the serving cwd, and none is slated for deletion here. In either
+case, seeing
+`./.venv/bin/gunicorn` means `pm2` is serving the supported root-`uv`
+runtime. A `/home/odbadmin/.pyenv/.../gunicorn` path is the opposite
+signal — a stale legacy process left over from before v0.5.1, useful only
+for *detecting* a bad deploy. It is not a supported runtime (and `pyenv`
+itself, an unrelated Python interpreter manager, should be left installed).

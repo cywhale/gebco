@@ -10,7 +10,7 @@ synced (`cd dev2026 && uv sync --extra dev`).
 | Branch                  | `gebco_2026_api`                                            |
 | Runner                  | cowork desktop sandbox (Linux aarch64, 4 vCPU, 3.8 GB RAM)  |
 | Python (verification)   | 3.13.12 via `dev2026/.venv`                                 |
-| Canonical pkg versions  | `zarr==2.18.7`, `numcodecs==0.15.1`, `xarray==2026.4.0`, `netCDF4==1.7.4`, `h5netcdf==1.8.1`, `dask==2026.3.0` — what `uv sync --extra dev` resolves from `pyproject.toml` (see `dev2026/uv.lock`). Production runtime reads with `zarr==2.18.6` / `numcodecs==0.15.1` (`../Pipfile.lock`), which is on-disk compatible. |
+| Canonical pkg versions  | `zarr==2.18.7`, `numcodecs==0.15.1`, `xarray==2026.4.0`, `netCDF4==1.7.4`, `h5netcdf==1.8.1`, `dask==2026.3.0` — what `uv sync --extra dev` resolves from `pyproject.toml` (see `dev2026/uv.lock`). Production runtime reads with `zarr==2.18.6` / `numcodecs==0.15.1` (`../pyproject.toml` + `../uv.lock`), which is on-disk compatible. |
 | Sandbox deviation       | The actual conversion run in this report was executed with `zarr==3.2.1` / `numcodecs==0.16.5` installed via `uv pip install --no-deps`, because Python 3.13 on this aarch64 sandbox can't build the `asciitree==0.3.3` sdist (uv's build isolation hits `RecursionError` inside `shutil.rmtree`). The script forces `zarr_format=2` regardless, so the produced store is bit-compatible with the canonical 2.18.x runtime — but if you reproduce on a clean Mac with `uv sync --extra dev`, expect the canonical versions and identical results. |
 | Source NetCDF           | `data_src/GEBCO_2026/GEBCO_2026_sub_ice.nc` (7.5 GB, DOI 10.5285/4f68d5c7-…) |
 | Produced Zarr           | `data/GEBCO_2026_sub_ice_topo.zarr` (Blosc/lz4 clevel=5 shuffle=1, 3.5 GB, 2048 chunks 675×2700) |
@@ -561,8 +561,9 @@ Verification after the normalisation:
 | Public endpoint | `https://api.odb.ntu.edu.tw/gebco?lon=122.36&lat=25.02&mode=point` → HTTP 200, `z=-1173` |
 | Public OpenAPI server | `/gebco/openapi.json` contains `https://api.odb.ntu.edu.tw` |
 
-This is the current production state after merge: VM37 serves GEBCO_2026 from
-the root checkout on `main`, not from `.stage_v051`.
+This was the production state after the v0.5.2 merge on `2026-05-27`: VM37
+served GEBCO_2026 from the root checkout on `main`, not from `.stage_v051`.
+See Phase I below for the later v0.5.5 rollout state on both VMs.
 
 
 
@@ -617,12 +618,519 @@ re-run the same way; see Phase A above.
       macOS / Linux; the wrapper/binary mismatch reported in an earlier
       Linux sandbox session was sandbox-specific, not a project constraint.
     - As a final belt-and-suspenders, running a `curl` against a known
-      polygon on the production Pipenv env remains good practice before
-      cutting the release.
-* OpenAPI version in `gebco_app.py` is still `"1.0.0"` — bump to `1.1.0` is
-  left to the merge PR.
+      polygon on the production runtime (the root `uv`-managed `.venv`)
+      remains good practice before cutting the release.
 * The reported sandbox versions (`zarr==3.2.1`, `numcodecs==0.16.5`) deviate
   from the canonical `uv sync` resolution (`zarr==2.18.7`, `numcodecs==0.15.1`).
   See the environment table above for the reason. Re-running the suite on a
   Mac with the canonical versions should reproduce identical numerical results
   (the Zarr was written with `zarr_format=2` and lossless codecs).
+
+---
+
+## v0.5.3 Hardening — Phase D / E / F
+
+These three phases were added on the v0.5.3 hardening branch and stand
+alongside the v0.5.0 phases. They cover bbox sizing, dask-pool ablation,
+and the np.append → list speedup (deferred).
+
+### Phase D — bbox sizing probe (informs `MAX_BBOX_CELLS_LINE` / `MAX_POLYGON_CELLS`)
+
+**Reproducer (on Mac, canonical 2026 Zarr present):**
+
+```bash
+cd ~/proj/gebco/dev2026
+uv sync --group dev   # idempotent
+uv run python scripts/probe_bbox_limits.py
+```
+
+The script measures wall time + peak RSS delta for both the line/point
+materialise path (`ds.sel(...).elevation.values`) and the polygon path
+(`meshgrid → shapely.points → shapely.contains` mask + masked
+`elevation`) at increasing bbox cell counts.
+
+Mac run completed on the canonical 2026 Zarr. One important observation:
+the polygon path crosses the heuristic threshold extremely early. By
+`1e7` raw bbox cells it already exceeded both the `2.0 s` and `1200 MB`
+polygon limits, and by `5e7` raw cells the probe hit ~10 GB RSS. That
+means the heuristic in the spec is much stricter than the current
+frontend "1M rows" expectation for thin polygons; treat the numbers
+below as a risk signal, not as an automatic instruction to lower the
+production cap to `1e7`.
+
+Measured table:
+
+| target raw cells | side (°) | line cells | line s | line RSS MB | poly cells | poly s | poly RSS MB |
+|------------------|----------|------------|--------|-------------|------------|--------|-------------|
+| 1e5              | 1.318    | 99,856     | 0.133  | 23.2        | 99,856     | 0.044  | 23.2        |
+| 1e6              | 4.167    | 1,000,000  | 0.008  | 8.1         | 1,000,000  | 0.412  | 221.1       |
+| 1e7              | 13.176   | 9,998,244  | 0.015  | 93.4        | 9,998,244  | 3.262  | 2,225.7     |
+| 5e7              | 29.463   | 50,013,184 | 0.027  | 259.1       | 50,013,184 | 14.037 | 10,379.9    |
+| 1e8              | 41.667   | 100,000,000| 0.160  | 494.2       | not run    | n/a    | n/a         |
+| 2.5e8            | 65.881   | 238,476,584| 0.091  | 283.8       | not run    | n/a    | n/a         |
+| 5e8              | 93.169   | 410,440,160| 0.145  | 349.8       | not run    | n/a    | n/a         |
+
+Cap-picking heuristic (from `specs/v0.5.3_hardening_checklist_v2.md` §3):
+* `MAX_BBOX_CELLS_LINE` = lowest cell count where line_s > 1.0 s OR line_RSS > 800 MB.
+* `MAX_POLYGON_CELLS`   = lowest cell count where poly_s > 2.0 s OR poly_RSS > 1200 MB.
+
+Observed from this run:
+* The line-path heuristic was not hit even at the largest tested square
+  bbox; current fallback `MAX_BBOX_CELLS_LINE=2e8` remains conservative.
+* The polygon-path heuristic would point to `MAX_POLYGON_CELLS≈1e7`,
+  but that directly conflicts with the spec's requirement to keep large
+  thin frontend polygons working. Do not lower the polygon cap solely
+  from this square-bbox probe; reconcile it against the real frontend
+  archetypes before changing the production default.
+
+### Phase D2 — polygon cap probe for frontend-like shapes
+
+Phase D2 was added specifically because `frontend rows` and
+`raw_bbox_cells` are different quantities. The script probes a few
+frontend-like polygon archetypes and records only scalar metrics:
+`raw_bbox_cells`, `mask_ratio`, estimated rows after `sample=5`,
+wall-time, and RSS delta.
+
+**Reproducer (on Mac, canonical 2026 Zarr present):**
+
+```bash
+cd ~/proj/gebco
+./.venv/bin/python dev2026/scripts/probe_polygon_cap_shapes.py
+```
+
+Measured summary:
+
+| shape | safe up to raw cells | first bad raw cells | mask ratio at knee | est. rows at knee (`sample=5`) | limiting factor |
+|-------|----------------------|---------------------|--------------------|-------------------------------:|-----------------|
+| dense_rect | 6,728,836 | 7,333,264 | 1.000 | 293,331 | rss/time |
+| thin_rect (diagonal ribbon) | none | 1,052,676 | 0.048 | 2,041 | time |
+| coastal (jagged) | none | 999,600 | 0.874 | 34,964 | time |
+| cross180_thin | none | 46,497,188 | 0.071 | 131,965 | rss/time |
+
+Key takeaway:
+
+* `frontend rows` is **not** a safe proxy for backend polygon cost.
+* The diagonal-ribbon thin polygon crossed the `2.0 s` threshold at only
+  ~`1.05e6` raw bbox cells while estimating just ~`2k` returned rows
+  after `sample=5`.
+* The cross-180 thin case was much worse: ~`4.65e7` raw bbox cells,
+  mask ratio only `0.071`, estimated rows only ~`132k`, yet the split +
+  mask path took `112 s` and ~`8.3 GB` RSS.
+
+Interpretation:
+
+* The Phase D square-bbox result (`~1e7`) was **not** just pessimism.
+* Large sparse polygons can still be backend-expensive because the
+  current implementation allocates arrays over the full bbox before the
+  mask eliminates most cells.
+* Therefore the existing frontend "1M rows" expectation must **not** be
+  used to justify a large `MAX_POLYGON_CELLS` default.
+
+### Phase E — dask multiprocessing pool ablation (`GEBCO_DASK_POOL_SIZE`)
+
+**v0.5.3 ships with the env knob only**; default `4` preserves v0.5.2
+behaviour byte-for-byte. The flip to `0` (off) is a separate small
+follow-up commit gated on these two stages.
+
+#### Stage A — dev2026 micro-benchmark
+
+```bash
+cd ~/proj/gebco/dev2026
+GEBCO_DASK_POOL_SIZE=4 uv run python scripts/benchmark_old_new_api.py --n 400 --warmup 20 --seed 42
+GEBCO_DASK_POOL_SIZE=0 uv run python scripts/benchmark_old_new_api.py --n 400 --warmup 20 --seed 42
+```
+
+Mac micro-benchmark results:
+
+* `GEBCO_DASK_POOL_SIZE=4`
+  * OLD median `2.41 ms`, P95 `4.10 ms`
+  * NEW median `2.40 ms`, P95 `4.11 ms`
+* `GEBCO_DASK_POOL_SIZE=0`
+  * OLD median `2.40 ms`, P95 `3.76 ms`
+  * NEW median `2.38 ms`, P95 `3.48 ms`
+* NEW median ratio `(off / on)` = `0.99×`
+* NEW P95 delta `(off - on)` = `-0.63 ms`
+
+Method caveat: `benchmark_old_new_api.py` measures the direct
+`src.zprofile.zprofile()` point path, not the full FastAPI import path
+that configures the dask pool in `gebco_app.py`. So Stage A is useful as
+an upper-bound sanity check, but Stage B soak on VM37 remains the real
+decision gate for changing the default.
+
+#### Stage B — VM37 staging soak
+
+Plan: run with `GEBCO_DASK_POOL_SIZE=4` for one week, capture PM2
+latency + RSS baseline; switch to `GEBCO_DASK_POOL_SIZE=0` for one week
+and compare. Decision rule: flip default to `0` if both stages within
+5 % P95.
+
+### Phase F — long-polyline benchmark (v0.5.4 W1 / H9)
+
+H9 (`np.append` → list accumulation in `src/zprofile.py` +
+`src/xmeridian.py`, ~70 call sites) lands in v0.5.4 PR1 together with
+the H13 follow-up (`gebco_app.py` consumes a polars DataFrame from
+zprofile in dataframe mode internally — no JSON round-trip for the
+request log row count).
+
+**Reproducer (run on Mac, canonical 2026 Zarr present):**
+
+```bash
+cd ~/proj/gebco
+
+# Sparse mode — 2-vertex line spanning 20° (the asymptotic H9 regime).
+# Exercises the inner cell-walk loop with ~4800 nested-loop iterations
+# per segment; this is where the v0.5.3 np.append cost was O(n²).
+uv run python dev2026/scripts/benchmark_long_polyline.py \
+    --style sparse --span-deg 20 --warmup 2 --trials 5 --seed 2026
+
+# Dense mode — 5000 input vertices over a small span. Every segment is
+# sub-cell so the inner loop is skipped; H9 only affects segment-level
+# appends. Expected speedup is modest (~1.2–1.5×) because numpy
+# realloc on small growing arrays is well-amortised by the allocator.
+uv run python dev2026/scripts/benchmark_long_polyline.py \
+    --style dense --n 5000 --warmup 2 --trials 5 --seed 2026
+```
+
+Acceptance (v0.5.4 plan §8 / §12, final Mac run):
+
+* **sparse-style total wall ≥ 3×** vs v0.5.3 baseline
+* **dense-style total wall ≥ 3×** vs v0.5.3 baseline
+* decomposition profile on the final branch should still show that the
+  remaining wall is mostly Zarr/xarray rather than the H9 inner loop
+* no regression on single-point latency
+* `verify_polygon_meridian.py` T5/T6 numbers byte-equal across the
+  H9 + pyproj swap (pyproj.Geod.inv numerical output matches geopy to
+  3.6 pm — both use WGS84/Karney geographiclib internally)
+
+Final decomposition snapshot (post-fix branch):
+
+  `profile_sparse_polyline.py` on the final branch reports:
+  `crossBoundary 0.02 ms`, `ds_sel 0.58 ms`, `values_materialise 13.98 ms`,
+  `inner_walk 4.96 ms`, `buffers_to_array 0.98 ms` per call
+  (timed total `20.52 ms`). So after H9 lands, the remaining wall is
+  indeed mostly the Zarr materialisation stage. That decomposition is
+  now a description of the *post-fix* bottleneck, not a reason to relax
+  the total-wall target: the final Mac benchmark exceeds the original
+  ≥3× goal by a large margin.
+
+Reproducer for the decomposition (run on Mac, real Zarr):
+
+```bash
+cd ~/proj/gebco
+uv run python dev2026/scripts/profile_sparse_polyline.py \
+    --span-deg 20 --trials 5
+```
+
+| style  | param        | impl   | median ms | P95 ms | RSS Δ MB |
+|--------|--------------|--------|-----------|--------|----------|
+| sparse | span=20°     | v0.5.3 |   206.26  | 207.20 |   30.2   |
+| sparse | span=20°     | v0.5.4 |    22.94  |  23.00 |   25.8   |
+| dense  | n=5000       | v0.5.3 |   237.44  | 242.01 |    0.3   |
+| dense  | n=5000       | v0.5.4 |    15.71  |  15.98 |    0.2   |
+
+Derived total-wall speedups on Mac:
+
+* sparse: `206.26 / 22.94 = 8.99×`
+* dense:  `237.44 / 15.71 = 15.11×`
+
+H13 follow-up check: `verify_polyhandler_endpoint.py` row counts
+unchanged across the dataframe-mode switch in `gebco_app.py` (the
+handler now reads `df.height` instead of decoding the response body).
+
+### Phase G — polygon redesign benchmark (v0.5.4 W2-B)
+
+W2-B redesigns `src.polyhandler.process_polygon_part`:
+
+1. **Cell-budget batching** — `GEBCO_POLYGON_BATCH_CELLS` (default
+   `1_000_000`) caps per-batch cells regardless of bbox aspect.
+   `batch_lats = max(1, BATCH_CELLS // n_lons)`.
+2. **`shapely.contains_xy`** instead of `shapely.points + shapely.contains`
+   — vectorises into GEOS directly from numpy arrays without one Python
+   `Point` object per cell. Round-3 sandbox measurement on a 1M-point
+   batch: 29.5 ms vs 358.6 ms (~12× faster), byte-equal mask output,
+   and ~10× less RSS per batch.
+3. **`gc.collect()` per batch** — `del` alone doesn't always trigger
+   immediate cycle collection on GEOS / numpy internals; forcing
+   `gc.collect()` after each batch keeps peak RSS bounded to one
+   batch's working set. Without this, ~24 batches' worth of shapely
+   temporaries accumulated to ~2 GB on the D2 cross180_thin case
+   (codex measured 2172 MB RSS pre-round-3).
+
+> **Sample-aware reality check.** At the production endpoint default
+> (`sample=5`) the strided bbox is 25× smaller than at `sample=1`, so
+> the W2-B fragmentation often doesn't bite — small / coastal /
+> dense-rect archetypes still fit in one batch and W2-B is effectively
+> a no-op. The win is most pronounced for the D2 cross180_thin case at
+> `sample=1` (raw bbox 46 M cells → ~24 batches per half instead of
+> 1). That's why `benchmark_polygon_shapes.py` defaults to `--sample 1`
+> — it measures the worst-case path the plan §12 acceptance numbers
+> were derived from.
+
+#### G.0 cProfile snapshot (pre-W2-B) — MUST land before PR2
+
+The v0.5.4 plan §5 pre-work paragraph requires capturing where the v0.5.3
+112 s for `cross180_thin` actually goes (shapely.points vs
+shapely.contains vs meshgrid vs DataFrame build) before the redesign
+ships. This sets the reviewer's expectation for whether W2-B should
+improve wall time, RSS, or both.
+
+```bash
+# Run on Mac. Do NOT run inside the sandbox — 8 GB RSS will OOM.
+cd ~/proj/gebco
+uv run python dev2026/scripts/profile_cross180_thin.py \
+    --width 25
+```
+
+| rank | function                                       | cum %  |
+|------|------------------------------------------------|--------|
+| 1    | `src.polyhandler.polyhandler`                  | ~100%  |
+| 2    | `src.polyhandler.process_polygon`              | ~100%  |
+| 3    | `src.polyhandler.process_polygon_part`         |  ~91%  |
+| 4    | `xarray.DataArray.values` / `Variable.values`  |  ~73%  |
+| 5    | `dask.array.__array__` / `dask.base.compute`   |  ~73%  |
+
+Note: after fixing the profiling script to exclude import/open overhead,
+the pre-W2-B `sample=5` snapshot is small enough that the hottest frames
+are the actual polygon call stack plus xarray/dask materialisation. The
+very large `sample=1` failure mode is quantified by Phase D2 and G.1.
+
+#### G.1 P-Bench-2 archetype benchmark — before / after
+
+```bash
+cd ~/proj/gebco
+uv run python dev2026/scripts/benchmark_polygon_shapes.py --trials 3
+```
+
+The script enforces the v0.5.4 plan §12 acceptance thresholds; if any
+archetype median exceeds, the script returns non-zero and prints which.
+
+| archetype     | impl       | rows | median s | P95 s | RSS Δ MB | verdict |
+|---------------|------------|------|----------|-------|----------|---------|
+| thin_ribbon   | v0.5.3     | 54358 |  2.988  | 2.988 |  180.3   | FAIL    |
+| thin_ribbon   | v0.5.4 W2B | 54358 |  0.121  | 0.122 |    5.8   | PASS    |
+| coastal       | v0.5.3     | 873191 | 3.288  | 3.288 |  204.9   | FAIL    |
+| coastal       | v0.5.4 W2B | 873191 | 0.127  | 0.129 |   51.8   | PASS    |
+| cross180_thin | v0.5.3     | 3299125 | 114.477 | 114.477 | 6304.0 | FAIL |
+| cross180_thin | v0.5.4 W2B | 3299125 | 4.115 | 4.129 | 203.6 | PASS |
+
+Acceptance (v0.5.4 plan §12):
+
+* `thin_ribbon`   median ≤ 0.5 s
+* `coastal`       median ≤ 1.5 s
+* `cross180_thin` median ≤ 30 s AND RSS Δ ≤ 2000 MB
+
+#### G.2 T7 cross-180 thin regression
+
+```bash
+uv run python dev2026/scripts/verify_polygon_meridian.py
+```
+
+T7 was added in v0.5.4 (covers the D2 cross180_thin geometry).
+Acceptance: identical row count + identical cell coordinates between
+2023 and 2026, z|Δ| P95 within the same band as T1–T6.
+
+| Case | Label                                 | n cells | exact | P50 | P95 | P99 | max | verdict |
+|------|---------------------------------------|---------|-------|-----|-----|-----|-----|---------|
+| T7   | Polygon — cross-180 thin (D2 archetype) | 2880 | 407 | 3 | 16 | 33 | 88 | PASS |
+
+### Phase H — `MAX_POLYGON_CELLS` revisit after PR2
+
+Per v0.5.4 plan §6 PR3 derived target:
+
+> if post-W2 `cross180_thin` at ~5e7 raw bbox cells is under
+> `5.0 s / 1 GB RSS`, `MAX_POLYGON_CELLS` should be re-evaluated in the
+> `5e7–1e8` range instead of left at `2e9`.
+
+Decision (Mac final run):
+
+* `cross180_thin` at the D2-sized benchmark now lands at `4.115 s /
+  203.6 MB`, comfortably under the derived `5.0 s / 1 GB RSS` target.
+* Therefore `GEBCO_MAX_POLYGON_CELLS` can be tightened from the
+  provisional `2e9` to **`5e7`** by default.
+* The env knob remains overrideable for operational tuning, but the
+  default is now a real guard rather than a dormant placeholder.
+
+---
+
+## v0.5.3 Hardening — sandbox unit-test run (this branch)
+
+Run on the Linux sandbox where polars-lts-cpu can't reliably install
+(35 MB download keeps timing out). Excludes the four polars-dependent
+test files; those run on a Mac.
+
+```bash
+.venv/bin/python -m pytest \
+    tests/test_modes.py tests/test_validation.py tests/test_lon360_input.py \
+    tests/test_jsonsrc.py tests/test_logger_lifecycle.py tests/test_xmeridian.py \
+    -p no:cacheprovider --basetemp=/tmp/pytt
+# 64 passed, 4 warnings in 0.15s
+```
+
+On Mac (with polars present), the full suite is:
+
+```bash
+cd ~/proj/gebco
+uv run --group dev pytest tests/ -q
+# expected: 100+ passed (modes / validation / lon360 / jsonsrc / logger /
+#           xmeridian / zprofile / polyhandler / bbox_guard)
+```
+
+---
+
+## Phase I — v0.5.5 line sparse-read rollout and public parity
+
+> **Historical record of the v0.5.5 rollout (`2026-05-26` → `2026-05-31`).**
+> "now", "current" and "final deployed state" below describe the state at
+> that time, not today. Production has since moved on through v0.5.6 and
+> v0.5.7 and is at `865a794` as audited on `2026-12-24`; `AGENTS.md` ->
+> "Current deploy reality" is the authority for the deployed state. The
+> measurements and revisions here are left exactly as recorded.
+
+This phase covers the post-v0.5.4 line-path redesign (`gebco_2026_perf_v054`)
+that changed the effective line cap behaviour. The important operational fact
+is that **both public VMs now run the same v0.5.5 code path**:
+
+* VM37 / `api.odb.ntu.edu.tw`
+* VM34 / `ecodata.odb.ntu.edu.tw`
+
+Both serve from the root checkout (`~/python/gebco`), branch
+`gebco_2026_perf_v054`, revision `ad4179c`, via pm2 → root `.venv` gunicorn.
+
+### I1. Production reality check that caught a real rollout hazard
+
+The first VM34 cutover looked healthy for simple point smoke, but `Q4 lon360`
+still returned `500`. Root cause was **not** the branch code. The VM was still
+serving an old `pyenv`/gunicorn process on `127.0.0.1:8013`; pm2 metadata had
+not actually taken over the listener yet. Once pm2 was restarted explicitly via
+`conf/ecosystem.config.js`, loopback `Q4` immediately became `200`.
+
+Practical lesson for future agents:
+
+* do **not** trust git branch state or file contents alone after deployment
+* always verify the live listener with both:
+  * `pm2 describe gebco`
+  * `ps -ef | grep gunicorn | grep 8013`
+* if you still see `/home/odbadmin/.pyenv/.../gunicorn`, you are not testing
+  the intended runtime even if the repo checkout is correct
+
+### I2. Public A/B after VM34 cutover (v0.5.4 baseline vs v0.5.5 candidate)
+
+Harness:
+
+```bash
+cd ~/proj/gebco
+uv run python dev2026/scripts/api_compare_v054_vs_v052.py
+```
+
+At this moment the filename was historical. The actual comparison was:
+
+* `api.odb` = v0.5.4 baseline
+* `ecodata` = v0.5.5 candidate
+
+Key result:
+
+* `Q1–Q7` normal-success cases returned byte-identical bodies between the two
+  public sites where behaviour was expected to match
+* `Q5` large line and `Q6` large `MultiLineString` were dramatically faster on
+  the v0.5.5 site
+* `Q8` near-cap diagonal transect returned `200` on v0.5.5 while the v0.5.4
+  site still returned `413`
+
+This is the evidence that v0.5.5 is not merely "not slower"; it resolves a
+practical breaking change introduced by the v0.5.4-era line bbox proxy.
+
+### I3. VM34 stability soak before VM37 rollout
+
+Loopback-only stability script (10 repeats each for Q1/Q4/Q5/Q6, then small
+concurrency, then `pm2 restart gebco --update-env` and re-check):
+
+| Case | repeated median | repeated P95 | bytes |
+|------|------------------|--------------|-------|
+| Q1 cross-0 line | 12.6 ms | 13.1 ms | 42,675 |
+| Q4 lon360       | 15.6 ms | 72.8 ms | 62,895 |
+| Q5 large line   | 90.4 ms | 95.3 ms | 647,512 |
+| Q6 MultiLineString | 165.4 ms | 165.9 ms | 1,252,806 |
+
+Small concurrency:
+
+| Case | concurrency | ok | round wall | median req |
+|------|-------------|----|------------|------------|
+| Q5 | 4 | 4/4 | 210.1 ms | 202.9 ms |
+| Q5 | 6 | 6/6 | 211.8 ms | 199.6 ms |
+| Q6 | 4 | 4/4 | 365.2 ms | 358.7 ms |
+| Q6 | 6 | 6/6 | 479.3 ms | 457.9 ms |
+
+Restart safety (`pm2 restart gebco --update-env`):
+
+| Case | status | wall |
+|------|--------|------|
+| Q1 | 200 | 208.8 ms |
+| Q4 | 200 | 99.0 ms |
+| Q5 | 200 | 101.9 ms |
+| Q6 | 200 | 166.4 ms |
+
+No new traceback appeared in `tmp/err.log`; only normal gunicorn shutdown /
+startup lines were observed. VM34 staging listener `.stage_v055:18014` was
+removed after the soak to avoid future confusion.
+
+### I4. VM37 rollout to v0.5.5
+
+VM37 was then updated to the same branch / revision and restarted through pm2.
+The first smoke immediately confirmed:
+
+* point mode `200`
+* `Q1` cross-0 line `200`
+* `Q4` lon360 `200`
+
+The important follow-up was `Q8`. An early public check still saw `413`; after
+completing the real pm2 cutover and confirming the root `.venv` gunicorn was
+bound to `8013`, both loopback and public checks returned `200`.
+
+This means the earlier `413` was a deployment-state artefact, not a remaining
+code bug.
+
+### I5. Final public parity (both VMs on v0.5.5)
+
+Final direct public check for the original `Q8` near-cap transect:
+
+```text
+https://api.odb.ntu.edu.tw/gebco?...Q8...      -> 200, ~134.7 ms
+https://ecodata.odb.ntu.edu.tw/gebco?...Q8...  -> 200, ~108.1 ms
+```
+
+So the final deployed state is:
+
+* both public VMs are on v0.5.5
+* `Q8` is accepted on both
+* the practical v0.5.4 breaking change (reasonable long transect rejected by
+  early bbox cap) is resolved in production
+
+### I6. Temporary VM34 polygon-cap compatibility override
+
+After both VMs were on v0.5.5, a separate frontend integration issue appeared:
+the ODB map frontend behind `service.oc.ntu.edu.tw/data/gebco` did not handle
+backend `413` gracefully for very large polygon requests. One real user query
+returned:
+
+* `413` with branch default `GEBCO_MAX_POLYGON_CELLS=5e7`
+* `200` when the same code was run with `GEBCO_MAX_POLYGON_CELLS=2e9`
+
+Measured on VM34 with the exact polygon payload in a temporary loopback probe:
+
+| cap | status | wall | bytes | rows |
+|-----|--------|------|-------|------|
+| `5e7` | 413 | immediate | n/a | n/a |
+| `2e9` | 200 | ~6.3 s | ~279 MB | 10,729,265 |
+
+This is **not** a claim that the payload is frontend-safe — it is far beyond
+the frontend's own 1M-point rendering limit. The temporary override exists
+only so the frontend can receive data (or apply its own client-side cap path)
+instead of crashing on an unhandled `413`.
+
+Operational decision taken on `2026-05-31`:
+
+* VM34 / `ecodata`: set `.env` `GEBCO_MAX_POLYGON_CELLS=2000000000`
+* VM37 / `api.odb`: keep the branch default `5e7`
+
+This is an intentionally asymmetric policy and should be revisited after the
+frontend adds explicit `413` handling.

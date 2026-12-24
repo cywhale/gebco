@@ -32,19 +32,53 @@ gebco/
 ├── conf/                 # gunicorn/pm2 config
 ├── scripts/              # deployment/runtime helper scripts
 ├── simu/                 # legacy experiment scripts (ignore unless asked)
-├── Pipfile / Pipfile.lock  # Production runtime (Python 3.11, Pipenv)
-├── requirements.txt      # Mirror of Pipfile (for non-Pipenv deployments)
+├── pyproject.toml / uv.lock  # AUTHORITATIVE production dependency manifest.
+│                             # VM34 and VM37 both build their .venv with
+│                             # `uv sync`. New production deps go HERE only.
+├── Pipfile / Pipfile.lock  # ARCHIVED pre-v0.5.1 Pipenv runtime — historical
+├── requirements.txt        # ARCHIVED pre-v0.5.1 pip mirror — historical
+│                           # Neither is maintained, synchronized or tested.
+│                           # See "Dependency workflow — uv only".
 ├── change_log.md
 └── README.md             # End-user facing
 ```
 
 ## Branch model
 
-* **main** — current production branch again as of `2026-05-27` (VM37 has been
-  normalised back from staging checkout to the root repo on `main`).
-* **gebco_2026_api** — upgrade branch used to develop and stage the GEBCO_2026
-  rollout before merge. Keep it until at least one full GEBCO release cycle
-  because it captures the conversion/review history in a linear branch.
+* **main** — the stable code baseline. Through `1cb09e2` it carried the
+  v0.5.2 line only (GEBCO_2026 rollout + deployment hardening + metadata
+  cleanup). The `integration/v057-main` integration — opened as a PR against
+  `main` on `2026-12-24`, fast-forwarded from `gebco_2026_perf_v054` at
+  `c96e5ea` — brings `main` up to the full v0.5.3–v0.5.7 line with a tracked
+  tree identical to the production branch's. **`main` is a code baseline, not
+  a deployment pointer**: merging it deploys nothing, and the VMs keep serving
+  whatever "Current deploy reality" records. For performance comparisons
+  against the pre-v0.5.4 code, use the revision `1cb09e2` directly (the
+  `gebco_main_bench` worktree pins it), not the tip of `main`.
+* **gebco_2026_api** — historical upgrade branch used to develop and stage the
+  GEBCO_2026 rollout before merge. Keep it until at least one full GEBCO
+  release cycle because it captures the conversion/review history in a linear
+  branch.
+* **gebco_2026_perf_v054** — the production branch on both public VMs. The
+  VMs serve `865a794`, as audited on `2026-12-24`; the branch head has since
+  advanced to `c96e5ea` (PR #4 — docs and package metadata only, **not
+  redeployed**). Contains v0.5.4 polygon performance hardening, v0.5.5 line /
+  MultiLineString sparse-read redesign, the v0.5.6 cross-180 fix, and the
+  v0.5.7 S1 `jsonsrc` SSRF error-oracle remediation (PR #2 merged as
+  `05b77a4`, PR #3 as `865a794`).
+* **security/jsonsrc-error-oracle-20260922** — merged into
+  `gebco_2026_perf_v054` via PR #2 and PR #3; its work is live. Kept as
+  review history, not as a deployment source.
+* **docs/v057-deployment-state-alignment** — merged into
+  `gebco_2026_perf_v054` via PR #4 (`c96e5ea`). Docs and package metadata
+  only; no runtime change and no redeploy.
+* **v0.5.7 is deployed but NOT tagged.** "Running in production", "merged"
+  and "released" are three separate states here. The newest Git tag is
+  `v0.5.5` (on `1cbbabc`); **neither v0.5.6 nor v0.5.7 is tagged**, and
+  there is no GitHub release for either — so tags are not a reliable index
+  of what is deployed. Use this section and "Current deploy reality"
+  instead. Whether to cut a `v0.5.7` tag after the `main` integration lands
+  is a deliberate human decision, not something an agent should do.
 * Historical: `dev/` keeps the 2022→2023 Jupyter record as-is. Don't port it
   forward; mirror the pattern in `dev2026/` (new dir per data-version bump).
 
@@ -73,6 +107,40 @@ OpenAPI/public-doc metadata is now environment-driven in production:
 `HOST` is still used elsewhere in the app, but **Swagger/OpenAPI servers no
 longer fall back to localhost**. If `API_SERVERS` is unset, the generated
 OpenAPI omits the `servers` section instead of advertising a local URL.
+
+## Dependency workflow — uv only
+
+v0.5.1 moved the production runtime from Pipenv to uv
+(`specs/v0.5.1_migration_plan.md`). There are exactly **two** supported
+dependency projects, each with its own lockfile:
+
+| Scope | Manifest | Lockfile | Used by |
+|-------|----------|----------|---------|
+| Production runtime | root `pyproject.toml` | root `uv.lock` | gunicorn/uvicorn on VM34 + VM37 (`./.venv/bin/gunicorn`), and `uv run --group dev pytest tests/` |
+| Conversion / verification tooling | `dev2026/pyproject.toml` | `dev2026/uv.lock` | offline GEBCO conversion + verification only |
+
+**Adding a dependency:** add it to the applicable uv project and refresh
+*that* project's lockfile (`uv lock`). Nothing else — there is no third
+manifest to keep in step. A module imported directly by `src/` or
+`gebco_app.py` must be declared in the root `pyproject.toml` even when it
+already arrives transitively. `idna` (v0.5.7 S1) is the worked example:
+`src/jsonsrc.py` imports it directly and must not depend on `requests`
+continuing to pull it in.
+
+**`Pipfile`, `Pipfile.lock` and `requirements.txt` are archived.** They
+describe the pre-v0.5.1 Pipenv/pip runtime and are retained for
+historical reference only. They are **not** maintained, synchronized or
+tested, and they are already stale — `pyproj` has been a direct
+dependency since v0.5.4 and was never added to them. Do not update
+them, do not regenerate `Pipfile.lock`, and do not treat a difference
+between them and `uv.lock` as a bug.
+
+Pipenv is no longer a supported GEBCO runtime. **`pyenv` is a different
+tool** — a Python *interpreter* manager, unrelated to package management,
+and it is not to be removed from any VM. A
+`/home/odbadmin/.pyenv/.../gunicorn` process is a **stale-runtime
+detection signal**, never a supported deployment; see "Current deploy
+reality".
 
 ## Data sources
 
@@ -122,7 +190,7 @@ production Zarr; the ice_surface variant is only useful for schema checks.
 
 4. **numcodecs 0.16+ broke Blosc Zarr reads under numcodecs 0.15.1.**
    The error is `cannot import name cbuffer_sizes from numcodecs.blosc`. The
-   production Pipfile pins 0.15.1. The dev2026 venv uses 0.16+ because cp313
+   root uv project (`pyproject.toml` / `uv.lock`) pins 0.15.1. The dev2026 venv uses 0.16+ because cp313
    has no 0.15.x aarch64 wheels — and that's fine: dev2026 is write-only,
    production reads with 0.15.1. Don't unify these without testing.
 
@@ -177,6 +245,166 @@ production Zarr; the ice_surface variant is only useful for schema checks.
     app only reads the canonical name — but you can `rm -rf` it on a normal
     filesystem to reclaim ~3.8 GB.
 
+12. **v0.5.3 runtime knobs (all env-controlled, defaults preserve v0.5.2
+    behaviour where applicable):**
+
+    | Knob | Default | Effect |
+    |---|---|---|
+    | `GEBCO_JSONSRC_ALLOW_REMOTE` | `false` | set explicit `true` to opt in to remote URL fetches; inline JSON/GeoJSON is unaffected |
+    | `GEBCO_JSONSRC_MAX_BYTES` | `2000000` | streamed response size cap (bytes) |
+    | `GEBCO_JSONSRC_CONNECT_TIMEOUT_S` | `2` | URL connect timeout |
+    | `GEBCO_JSONSRC_READ_TIMEOUT_S` | `5` | URL read timeout |
+    | `GEBCO_MAX_BBOX_CELLS_LINE` | `200000000` (2e8) | line/point path bbox cap; raises 413 above |
+    | `GEBCO_MAX_LINE_CHUNKS` (v0.5.5) | `64` | sparse `mode=zonly` line / MultiLineString chunk-budget guard; raises 413 above |
+    | `GEBCO_LINE_SPARSE_MIN_CELLS` (v0.5.5) | `1000000` (1e6) | below this bbox-subset size, keep the legacy direct bbox materialise path for short lines |
+    | `GEBCO_MAX_POLYGON_CELLS` | `50000000` (5e7) | polygon path raw-bbox cap; raises 413 above |
+    | `GEBCO_DASK_POOL_SIZE` | `4` | dask multiprocessing pool; set `0`/`1` to disable |
+    | `GEBCO_LOG_LEVEL` | `WARNING` | structured app log level |
+    | `GEBCO_LOG_SAMPLE_RATE` | `1.0` | INFO-level sampling rate (future use) |
+    | `GEBCO_SLOW_REQUEST_MS` | `1000` | requests slower than this escalate to WARNING |
+    | `GEBCO_POLYGON_BATCH_CELLS` (v0.5.4) | `1000000` | per-batch cell budget for `polyhandler.process_polygon_part`; batch height auto-derives as `max(1, BATCH_CELLS // n_lons)` so thin polygons still get fragmented; `0` disables batching (one giant meshgrid like v0.5.3); renamed from the earlier `GEBCO_POLYGON_ROW_BATCH` because a fixed row-count knob was moot for thin polygons at production `sample=5` (the whole polygon already fitted in one batch) |
+
+    See `specs/v0.5.3_hardening_checklist_v2.md` for the rationale behind
+    each knob and how the cap defaults were chosen. `dev2026/scripts/probe_bbox_limits.py`
+    is the spike script for tuning the cap defaults against a real Zarr.
+
+    **Important follow-up from Phase D2:** do NOT treat frontend
+    "returned rows" as a proxy for polygon safety. The current polygon
+    implementation allocates over the full bbox before masking, so sparse
+    / ribbon / cross-180 polygons can be slow or memory-heavy even when
+    the final `sample=5` output would be tiny. See
+    `dev2026/scripts/probe_polygon_cap_shapes.py` and
+    `dev2026/TESTING.md` Phase D2 before changing
+    `GEBCO_MAX_POLYGON_CELLS`.
+
+    **v0.5.4 status:** the polygon redesign is now validated on Mac. The
+    row-batch redesign in
+    `src/polyhandler.process_polygon_part` (W2-B, round-3) combines
+    three optimisations: (a) `GEBCO_POLYGON_BATCH_CELLS` (default 1e6)
+    cell-budget batching with `batch_lats = max(1, BATCH_CELLS // n_lons)`,
+    (b) `shapely.contains_xy` instead of `shapely.points + shapely.contains`
+    (avoids per-cell Point objects, ~12× faster + much less RSS), and
+    (c) `gc.collect()` per batch to force shapely cycle reclaim. Round 4
+    additionally prepares the polygon geometry once per request-half
+    before `contains_xy`, which is what pushed `thin_ribbon` over the
+    final gate. Mac Phase G results:
+    `thin_ribbon 0.121 s / 5.8 MB`, `coastal 0.127 s / 51.8 MB`,
+    `cross180_thin 4.115 s / 203.6 MB`. Because the D2-sized
+    `cross180_thin` now lands under the derived `5.0 s / 1 GB` target,
+    `GEBCO_MAX_POLYGON_CELLS` default was tightened from provisional
+    `2e9` to `5e7`.
+
+    **v0.5.4 H9 status:** the np.append → list refactor in
+    `src/zprofile.py` + `src/xmeridian.py` is the *asymptotic* fix
+    (O(n²) → O(n) on the inner cell-walk loop), but profiling showed
+    `geopy.distance.geodesic` was the wall-time bottleneck on the
+    benchmark, not the np.append cost. The round-3 swap to
+    `pyproj.Geod.inv` (via `src.zprofile._seg_km`) is byte-equal to
+    geopy (both use WGS84/Karney geographiclib, max delta 3.6 pm) but
+    ~74× faster per call because pyproj wraps PROJ's C implementation
+    instead of geopy's pure-Python stack. Final Mac benchmark against
+    `main`: sparse `206.26 ms → 22.94 ms` (`8.99×`), dense
+    `237.44 ms → 15.71 ms` (`15.11×`). Adds `pyproj` to root
+    `pyproject.toml` runtime deps.
+
+    **v0.5.5 status:** line / `MultiLineString` requests in `mode=zonly`
+    now have a sparse, chunk-aware read path. This is the key fix for the
+    v0.5.4-era `Q8` regression where scientifically reasonable long
+    transects were rejected solely by the early bbox proxy. Important
+    details:
+    * `sample` is intentionally a **polygon-only** control. For point/line/
+      `MultiLineString`, the production API still behaves as `sample=1`.
+    * The sparse path originally applied only to `mode=zonly` line-like
+      requests. **Post-bug-fix (2026-06-23, O-3): the distance/`truncate`
+      (non-`zonly`) line path now shares the same touched-chunk read**
+      (`src/zprofile._read_cells_by_chunk` / `_line_chunk_budget_global`),
+      so cross-180° lines are no longer over-materialised or prematurely
+      `413`-ed. Lines with bbox ≥ `LINE_SPARSE_MIN_CELLS` read touched
+      chunks (guarded by `MAX_LINE_CHUNKS`); smaller lines keep the dense
+      read (guarded by `MAX_BBOX_CELLS_LINE`). The chunk gather is
+      byte-identical to the dense `ds_s1.values[idx]` read. See
+      `specs/bug_report_20260603.md`.
+    * The real bottleneck was not `ds.sel(...)` itself; it was
+      `ds_s1["elevation"].values`, which materialised the full bbox subset
+      before gathering touched cells. v0.5.5 replaces that with
+      planner-driven chunk reads against a cached raw Zarr handle
+      (`config.elev_zarr`) when the request is large enough to benefit.
+    * First-pass line guard is now two-layered: the old
+      `GEBCO_MAX_BBOX_CELLS_LINE` remains as the legacy / non-sparse guard,
+      while sparse `zonly` lines are primarily limited by
+      `GEBCO_MAX_LINE_CHUNKS`.
+    * Observability is part of the design. `zprofile(..., stats_out=...)`
+      and `polyhandler(..., stats_out=...)` emit per-request line stats
+      (bbox subset cells, touched chunks, projected bytes, output rows,
+      aggregate MultiLineString summaries) when sampling is enabled.
+      Production currently sets `GEBCO_LOG_SAMPLE_RATE=0` on both VMs to
+      avoid extra logging overhead on the hot path; raise it temporarily
+      during investigation windows.
+    * Verified deploy result on both public VMs (`api.odb`, `ecodata`) at
+      `ad4179c`: the former near-cap `Q8` diagonal transect now returns
+      `200` on both loopback and public endpoints rather than the
+      v0.5.4-era premature `413`. (`ad4179c` was the v0.5.5-era revision;
+      production is now `865a794` — see "Current deploy reality".)
+
+13. **mode tokens are now a set, not a substring search** (v0.5.3 H4).
+    `src/modes.py` exposes `parse_modes(mode_str) -> frozenset[str]` and
+    a `KNOWN_MODES` allowlist. Unknown tokens are warning-only — never
+    reject — so that future / typo / third-party tokens don't break
+    backward compatibility. When adding a new mode, update `KNOWN_MODES`
+    and the OpenAPI `mode` description string.
+
+14. **jsonsrc 7-layer defence lives in `src/jsonsrc.py`** (v0.5.3 H1).
+    Inline JSON dispatch is decided by the FIRST non-whitespace char
+    (`{` or `[`); anything else is treated as a URL. URLs go through
+    scheme allowlist → host normalise → host resolve → private-IP block
+    (incl. IPv4-mapped IPv6) → no-redirect → streamed size cap → JSON
+    parse. **Residual risk:** DNS rebinding is NOT mitigated (host
+    resolves "safely" during allowlist check but to a private address at
+    connect time); spec §6.5 documents this acceptance.
+
+15. **`jsonsrc` errors have a two-channel contract** (v0.5.7 S1, see
+    `specs/security/2026-09-22_jsonsrc_error_oracle_remediation.md`).
+    `JsonSrcError` carries a client-facing `public_message` and internal
+    `reason` / `host` / `detail`. Response handlers MUST use
+    `exc.public_message` — never `str(exc)`, and never a wrapped socket /
+    parser / `requests` exception — and pass `exc.log_fields()` to
+    `_error_response(..., log_extra=)`. Every failure on the remote path
+    raises `RemoteJsonSrcError`, so the public body is always the fixed
+    42-byte `{"Error":"jsonsrc could not be retrieved"}`; only the log
+    distinguishes DNS failure from an SSRF block. Inline-JSON errors keep
+    their descriptive text (no remote-host oracle). When adding a new
+    remote failure path, add a `reason`, not a new public message.
+
+16. **Host normalisation must agree with `requests`** (v0.5.7 S1).
+    `_normalize_host()` mirrors
+    `requests.PreparedRequest.prepare_url`: ASCII hosts lowercased and
+    passed through, non-ASCII hosts via `idna.encode(host, uts46=True)`
+    — the `idna` package, NOT the stdlib `"idna"` codec, and never
+    `str.casefold()`. Both of those are IDNA 2003 and fold `straße` to
+    `strasse` while `requests` dials `xn--strae-oqa`, so the guard would
+    validate a different host from the one connected to.
+    `tests/test_jsonsrc.py::test_guard_host_matches_requests_prepared_host`
+    pins the agreement against a real prepared URL; keep it passing if
+    `requests` is upgraded.
+
+17. **Cell-index buffers MUST be a 64-bit dtype — never `int16`.** Grid
+    columns reach 86399 and rows 43199. For a line crossing 180°,
+    `xmeridian.crossBoundary` inserts break-points at both ±180, so the bbox
+    spans the full grid width, `mlonbase`≈0, and bbox-relative column indices
+    become the absolute columns (~86399). `np.int16` (max 32767) silently
+    **wraps** those (`np.int16(86159)==20623`), so the read lands in the wrong
+    ocean (~lon −94) with no error — a silent wrong-depth bug that only shows
+    on cross-180 lines (cross-0 keeps indices small). This was the v0.5.4 H9
+    regression: it replaced `np.append` (which auto-promotes the array to
+    int64) with `np.asarray(idx1_buf, dtype=np.int16)`, copying the int16 from
+    the old empty-array initialiser. Fixed in `src/zprofile.py` (use
+    `np.int64`); regression test
+    `tests/test_zprofile.py::test_cross_180_line_matches_equivalent_noncrossing_line`.
+    **Lesson for perf refactors:** `np.append(int16_arr, python_ints)` returns
+    int64 — a `dtype=` on the replacement is NOT byte-equal. Always verify a
+    cross-180 line, not just cross-0, after touching the line walk.
+    See `specs/bug_report_20260603.md`.
+
 ## How to add a new GEBCO release (recipe)
 
 Used for 2026; reuse for 2027+.
@@ -199,6 +427,10 @@ Used for 2026; reuse for 2027+.
    * `verify_polyhandler_endpoint.py` — real `polyhandler()` with the
      production `sample=5` default. Requires polars in the dev2026 venv
      (`uv sync` handles it on macOS/Linux).
+   * `uv run --group dev pytest tests/` — v0.5.3 unit test suite
+     covering `src/modes`, `src/validation`, `src/jsonsrc`, `src/logger`,
+     `src/xmeridian`, `src/zprofile`, `src/polyhandler`, plus bbox-guard
+     trip tests.
 6. Update `gebco_app.py`: `lifespan` path, OpenAPI description (new DOI), and
    the endpoint summary string. Three string edits.
 7. Bump version in `change_log.md`.
@@ -220,38 +452,116 @@ Used for 2026; reuse for 2027+.
 * `decode_cf=False` everywhere on read — z is raw int16 from the grid. Don't
   let xarray rescale or fillna; the production code assumes raw integers.
 
-## Current deploy reality (VM37, 2026-05-27)
+## Current deploy reality (VM34 + VM37, audited 2026-12-24)
 
-VM37 production is currently served from:
+Both GEBCO API VMs are currently served from (VM37 is public; VM34 is
+restricted by its NGINX allowlist):
 
 * checkout: `/home/odbadmin/python/gebco`
-* branch: `main`
-* runtime: root `.venv` built by `uv sync --python 3.11`
+* branch: `gebco_2026_perf_v054`
+* revision: `865a794` — v0.5.7 S1 `jsonsrc` SSRF error-oracle remediation
+  (PR #3 merge; PR #2 merged earlier as `05b77a4`). Verified on both VMs by
+  a read-only audit on `2026-12-24`, from repo `HEAD`, the live process
+  cwd/executable, and API behaviour. **Treat those three as the evidence**,
+  not `pm2 describe` revision metadata (see the PM2 caveat below).
+  Git history has since moved past this revision without a redeploy: PR #4
+  (`c96e5ea`) and the `main` integration built on it are docs and package
+  metadata only. **`865a794` remains the deployed revision until someone
+  deploys a newer one.**
+* last reboot: both VMs rebooted `2026-12-11`; the `2026-12-24` audit is a
+  post-reboot check that the service came back on the intended revision.
+* runtime: root `.venv` built by `uv sync --python 3.11`; Python 3.11,
+  Polars 1.26.0
 * polygon dependency: installed post-sync via
   `./scripts/install_polars_variant.sh auto`
 * process manager: `pm2`
 * launcher: `conf/ecosystem.config.js` using `/bin/bash -lc` to invoke
   `./.venv/bin/gunicorn ... --keyfile conf/privkey.pem --certfile conf/fullchain.pem`
+* env:
+  * VM37 (`api.odb`): `API_SERVERS=https://api.odb.ntu.edu.tw`
+  * VM34 (`ecodata`): `API_SERVERS=https://ecodata.odb.ntu.edu.tw`
+  * both: `API_VERSION=1.1.0`, `GEBCO_LOG_SAMPLE_RATE=0`
+  * neither `.env` sets `GEBCO_JSONSRC_ALLOW_REMOTE`, so both VMs run on the
+    v0.5.7 default: **remote `jsonsrc` URL fetching is OFF** (see below)
+  * both use the branch default `GEBCO_MAX_POLYGON_CELLS=50000000` (`5e7`);
+    the `2026-12-24` audit found no override in either `.env`, PM2 environment,
+    or the running GEBCO process environment. The former VM34 `2e9` override
+    is no longer active.
 
-Quick verification command on VM37:
+Quick verification command on either VM:
 
 ```bash
-pm2 describe gebco | egrep 'exec cwd|script path|script args|revision|branch'
+"$HOME/.npm-global/lib/node_modules/pm2/bin/pm2" describe gebco | egrep 'exec cwd|script path|script args|revision|branch'
 ```
 
-Expected signals for the new deployment:
+Expected signals for the current deployment:
 
 * `exec cwd` points at `/home/odbadmin/python/gebco`
 * `script args` contains `./.venv/bin/gunicorn`
-* `branch` is `main`
+* `branch` is `gebco_2026_perf_v054`
 * point smoke:
   `curl -sk --get 'https://127.0.0.1:8013/gebco' --data-urlencode 'lon=122.36' --data-urlencode 'lat=25.02' --data-urlencode 'mode=point'`
   returns `z=-1173`
+* near-cap line smoke:
+  `curl -sk --get 'https://127.0.0.1:8013/gebco' --data-urlencode 'lon=-155,-143,-131,-118,-105,-92' --data-urlencode 'lat=-30,-18,-6,6,18,28' --data-urlencode 'mode=zonly'`
+  returns `200`
 
-If you see `.stage_v051` in `exec cwd`, you're looking at the historical
-staging checkout used during the cutover window on `2026-05-26`. If you still
-see `/home/odbadmin/.pyenv/.../gunicorn`, you're looking at the pre-v0.5.1
-legacy runtime.
+### Remote `jsonsrc` is off in production (v0.5.7)
+
+Since v0.5.7 `GEBCO_JSONSRC_ALLOW_REMOTE` defaults to **false** and only an
+explicit, case-insensitive `true` turns it on (`src/config._explicit_true_env`).
+Neither VM's `.env` sets it, so remote URL fetching is disabled on both.
+The read-only audit on `2026-12-24` confirmed, from outside, on both VMs:
+
+* `jsonsrc=http://127.0.0.1/` → HTTP `400`,
+  `{"Error":"remote jsonsrc is disabled (GEBCO_JSONSRC_ALLOW_REMOTE=false)"}`
+* point query → HTTP `200`, `z=-1173`
+
+**Inline JSON and GeoJSON are unaffected by this switch** — they never touch
+the URL path. Inline JSON and a small Polygon were both exercised on the
+deployment day, `2026-09-22` (the PM2 deployment records show VM37 started at
+15:41 UTC and VM34 at 15:42 UTC). Note the public body above is the
+*remote-disabled* message,
+which is a deployment constant and deliberately distinct from the fixed
+`{"Error":"jsonsrc could not be retrieved"}` returned once remote fetching is
+enabled; see invariant 15 and the remediation spec for why that is not an
+oracle.
+
+### VM34 PM2 metadata caveat (maintenance only — do not "fix" it)
+
+On VM34, `pm2 describe gebco` reports a stale `revision` of `ad4179c`. The
+repo `HEAD`, the running process cwd/executable and the API behaviour all
+agree on `865a794`; the metadata is simply not refreshed. VM34 also runs PM2
+daemon `6.0.14` against a local CLI `5.3.0` and has shown a
+"process list unsynchronized" warning.
+
+**Do not run `pm2 update` or `pm2 save` to tidy this.** Both would restart or
+rewrite the saved process list on a live public VM. This is recorded as a
+known maintenance caveat to schedule deliberately, not a deployment fault.
+When auditing, trust repo `HEAD` + process cwd/executable + API behaviour over
+`pm2 describe` revision fields.
+
+### VM34 NGINX allowlist
+
+VM34's `/gebco` location sits behind an internal/explicit-IP allowlist in
+NGINX. The configuration was not changed by this work. Expect public probes
+of `ecodata` to be filtered there before they reach gunicorn.
+
+**Stale-runtime detection (not a supported deployment).** If you see
+`.stage_v051`, `.stage_v054` or `.stage_v055` in `exec cwd`, you're looking at
+a historical staging checkout. If you still see `/home/odbadmin/.pyenv/.../gunicorn`,
+you're looking at a stale legacy process and **not** the intended
+deployment — the supported runtime is always `./.venv/bin/gunicorn` from the
+root `uv` env. This exact mismatch caused the first false-negative
+`Q4 lon360` diagnosis during the VM34 rollout. Use it to *identify* a stale
+process; do not remove `pyenv` itself from the VM, it is an unrelated
+interpreter manager.
+
+**Unused historical staging directories.** VM37 still has untracked
+`.stage_v051/` and `.stage_v054/`; VM34 still has `.stage_v055/`. The
+`2026-12-24` audit confirmed none of them is the serving cwd — both VMs run
+from the repo root. They are historical leftovers, **not** in use and **not**
+scheduled for deletion by this work; leave them in place.
 
 ## Where to ask "what did the last agent do?"
 

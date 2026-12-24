@@ -1,6 +1,6 @@
 [project]
 name = "gebco-api"
-version = "0.5.1"
+version = "0.5.7"
 description = "Production runtime for the GEBCO bathymetry FastAPI service."
 requires-python = ">=3.11,<3.12"
 dependencies = [
@@ -9,11 +9,20 @@ dependencies = [
     "fastapi[standard]==0.115.12",
     "geopy==2.4.1",
     "gunicorn==23.0.0",
+    # Direct import in src/jsonsrc.py: the SSRF guard must use the SAME
+    # IDNA implementation `requests`/`urllib3` use to build the hostname
+    # they dial (v0.5.7 S1). It arrives transitively via requests, but an
+    # undeclared direct import is one `requests` refactor from breaking.
+    "idna>=3.7,<4",
     "numcodecs==0.15.1",
     "numpy==1.26.4",
     "orjson==3.10.16",
     "pyarrow==19.0.1",
     "python-dotenv==1.1.0",
+    # pyproj is the v0.5.4 H9 fast-distance backend (74x faster than
+    # geopy.geodesic per call, byte-equal numerical output via the same
+    # WGS84/Karney geographiclib internals). See src/zprofile._seg_km.
+    "pyproj>=3.6,<4",
     "requests==2.32.3",
     "setuptools==78.1.0",
     "shapely==2.0.7",
@@ -24,3 +33,16 @@ dependencies = [
 
 [tool.uv]
 package = false
+
+# v0.5.3 hardening: unit tests for src/ legacy modules live in top-level tests/.
+# Run with `uv run --group dev pytest tests/ -q` (after the polars wheel is
+# installed via scripts/install_polars_variant.sh on Linux production targets).
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-mock>=3.14",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"

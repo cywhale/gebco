@@ -107,3 +107,394 @@
     -- Make FastAPI OpenAPI metadata env-driven (API_VERSION, API_SERVERS, GEBCO_DATASET_*)
     -- Stop advertising localhost in Swagger servers; use public domains only
     -- Bump public API metadata version to 1.1.0 and sync conf/gebco_v1.json
+
+#### ver 0.5.3 Public-API input-surface hardening + unit-test coverage
+
+    -- jsonsrc URL fetch: inline-first dispatch, scheme allowlist, getaddrinfo
+       + ipaddress private-CIDR block (incl. IPv4-mapped IPv6), allow_redirects=False,
+       streamed Content-Length-ignoring size cap (default 2 MB), connect/read timeouts.
+       Default still allows public http/https URLs (no behaviour change for legit clients).
+    -- lon/lat finite + range validation in both query and jsonsrc JSON paths
+       (rejects NaN, ±Inf, out-of-range; 400 with concrete message).
+       mode=lon360 now also ACCEPTS input in [0, 360] (validated first, then
+       normalised to [-180, 180] for grid lookup).
+    -- mode tokens parsed once into a frozenset; 16 substring matches retired.
+       Unknown tokens are warning-only, never reject (forward-compat).
+    -- bbox cell-count caps on both line/point and polygon paths; over-cap
+       requests return 413 instead of OOMing. Env knobs
+       GEBCO_MAX_BBOX_CELLS_LINE (default 2e8) and GEBCO_MAX_POLYGON_CELLS
+       (default 2e9 — provisional. Phase D2 showed the current polygon
+       implementation is bbox-bound rather than row-bound, so this guard is
+       effectively dormant in v0.5.3 and will be revisited in v0.5.4 after
+       the polyhandler redesign).
+    -- Dead df1.drop("distance") removed from gebco_app.py; invariant now
+       asserted inside polyhandler() so future regressions are caught.
+    -- GEBCO_DASK_POOL_SIZE env knob (default 4; preserves v0.5.2 behaviour
+       byte-for-byte). Ablation toward default 0 planned post-merge per spec.
+    -- Structured app-level logging via QueueHandler + QueueListener with
+       idempotent configure / shutdown wired into lifespan. One JSON log
+       line per request at INFO; errors and slow (>1000 ms) requests escalate
+       to WARNING regardless of level. Envs GEBCO_LOG_LEVEL (default WARNING),
+       GEBCO_LOG_SAMPLE_RATE, GEBCO_SLOW_REQUEST_MS.
+    -- numarr_query_validator raises ValueError instead of returning the
+       legacy "Format Error" string sentinel.
+    -- dev2026/scripts/convert_incremental.py default codec flipped to blosc;
+       zlib path now requires explicit --allow-slow-zlib (anti-foot-gun for
+       future GEBCO release upgrades).
+    -- New top-level tests/ tree with pytest fixtures; sandbox-runnable
+       unit tests pass (modes / validation / jsonsrc / lon360 / logger /
+       xmeridian), and the full Mac run `uv run --group dev pytest tests/`
+       passes including the polars-dependent suites (zprofile / polyhandler /
+       bbox guard).
+    -- Deferred to follow-up:
+       * H9 — np.append → list accumulation in zprofile/xmeridian hot paths
+         (~70 call sites; perf-only refactor, needs benchmark vs real Zarr
+         before merging).
+       * S1 bbox sizing probe ran on Mac and Phase D/Phase D2 were recorded;
+         results triggered the v0.5.4 performance plan rather than an
+         immediate polygon-cap tightening.
+       * H10 dask-pool default-off flip after VM37 staging soak.
+    -- Spec: specs/v0.5.3_hardening_checklist_v2.md (round-2 reviewed).
+
+#### ver 0.5.4 Performance hardening — H9 + polygon redesign
+
+    Branch: gebco_2026_perf_v054. Spec: specs/v0.5.4_performance_hardening_plan.md.
+
+    Status: implementation + Mac-side measurements complete on branch.
+
+    -- W1 / H9: Replace np.append accumulators in src/xmeridian.crossBoundary
+       and the multi-point branch of src/zprofile.zprofile with Python-list
+       buffers + a single np.asarray at the loop tail. Drops the long-polyline
+       hot path from O(n²) to amortised O(n).
+    -- W2-B round 4 (BLOCKER, from live A/B test): The unconditional
+       `gc.collect()` introduced in round 3 caused a ~3-4× polygon
+       regression for small / single-batch polygons in the live deploy.
+       Measured against ecodata.odb.ntu.edu.tw (v0.5.2) from
+       api.odb.ntu.edu.tw (v0.5.4), with 3-trial median:
+         * 0.5° Taiwan polygon, sample=1, mode=zonly:
+             v0.5.4=117ms  v0.5.2=41ms  (data byte-identical)
+         * 0.5° Taiwan polygon, sample=5, mode=zonly:
+             v0.5.4=68ms   v0.5.2=17ms  (data byte-identical)
+         * 1°x0.5° cross-180 Fiji polygon, sample=5, mode=zonly:
+             v0.5.4=132ms  v0.5.2=33ms  (data byte-identical)
+       Root cause: gc.collect on a busy gunicorn worker walks the entire
+       heap (xarray + dask + polars + zarr objects) — ~50ms per call.
+       For single-batch polygons there's nothing to collect (contains_xy
+       doesn't accumulate Python Point objects), so the gc is pure waste.
+       Fix: pre-compute `multi_batch = n_batches > 1` and gate the gc on
+       it, so cross-180 / very-large bbox (D2 cross180_thin) still get
+       RSS protection but the common small-polygon path matches v0.5.2
+       latency. Live A/B harness is now preserved in-repo at
+       `dev2026/scripts/api_compare_v054_vs_v052.py` for future deploy
+       verification and public-endpoint comparisons.
+    -- W1 / H9 round 4: Replace `np.absolute(scalar)` with builtin `abs()`
+       in zprofile + xmeridian hot loops (3x faster per-call on scalars;
+       numpy wraps the value before computing absolute). Adds
+       `dev2026/scripts/profile_sparse_polyline.py` for stage-level wall
+       decomposition.
+    -- W1 / H9 round 3: Swap geopy.distance.geodesic for pyproj.Geod.inv
+       (`src.zprofile._seg_km`). Both use the same WGS84/Karney geographiclib
+       algorithm internally so distance values are byte-equal (verified to
+       3.64e-12 km / 3.6 picometres max delta over 0.1-20000 km test pairs).
+       pyproj scalar call is ~74× faster than geopy.geodesic per call
+       (1.48 ms vs 110 ms for 4800 calls on a sandbox aarch64 venv) because
+       pyproj wraps PROJ's optimised C implementation instead of geopy's
+       pure-Python class+method stack on top of geographiclib. Mac final
+       benchmark against `main`:
+         * sparse style `206.26 ms → 22.94 ms` (`8.99×`)
+         * dense style  `237.44 ms → 15.71 ms` (`15.11×`)
+       Adds pyproj>=3.6,<4 to root pyproject.toml runtime deps.
+       Sandbox correctness gate: tests/test_xmeridian.py 13/13 pass
+       (including new long_alternating + long_polyline shape cases).
+       Mac correctness gate (TODO): verify_polygon_meridian.py T5/T6
+       byte-equal vs v0.5.3 + benchmark_long_polyline.py target ≥ 3× median speedup.
+    -- W1 H13 follow-up: gebco_app.gebco() now requests dataframe mode
+       internally and reads df.height directly for the structured log line,
+       removing the json.loads(response.body) round-trip the v0.5.3 ship
+       carried as a documented stop-gap.
+    -- W2-B: src/polyhandler.process_polygon_part now batches the
+       meshgrid + shapely.contains_xy pipeline on a **cell-count budget**
+       (default 1e6 cells/batch, env knob GEBCO_POLYGON_BATCH_CELLS).
+       Batch height auto-derives so thin polygons (where row-count
+       batching from the earlier v0.5.4 draft was a no-op) still get
+       fragmented. Preserves exact contains-on-cell-centre semantics →
+       polygon outputs byte-equal to v0.5.3. Includes a cheap lat-extent
+       prefilter that drops whole batches outside the polygon's bbox.
+    -- W2-B round 3: Replace shapely.points + shapely.contains with
+       shapely.contains_xy. The latter vectorises directly from numpy
+       coordinate arrays into GEOS without constructing one Python
+       Point object per cell — ~12× faster wall (29.5 ms vs 358.6 ms on
+       a 1M-point batch in sandbox) AND drops per-batch peak RSS from
+       ~80 MB of Point PyObjects to ~8 MB of mask+meshgrid scratch.
+       Mask output is byte-equal to the pre-round-3 implementation.
+    -- W2-B round 3: Add gc.collect() at end of each row-batch loop to
+       force immediate reclaim of GEOS / numpy temporaries before the
+       next batch allocates. `del` alone doesn't always run cycle
+       collection on shapely's internal references, which let the
+       v0.5.3-era ~80 MB-per-batch temporaries accumulate into ~2 GB
+       across 24 batches on the D2 cross180_thin case. With gc.collect
+       per batch, peak RSS is bounded to one batch's working set.
+    -- W2-B round 4: Prepare the polygon geometry once per request half
+       before calling `shapely.contains_xy`, and remove the leftover
+       `print("Got geometry ...")` hot-path debug output. This is what
+       finally moved `thin_ribbon` from a borderline `0.52–0.56 s`
+       fail into a stable `0.121 s` pass on Mac.
+    -- New env knob: GEBCO_POLYGON_BATCH_CELLS (default `1_000_000`).
+       Renamed from the v0.5.4 draft's GEBCO_POLYGON_ROW_BATCH after
+       codex measurements showed a row-count knob was moot for thin
+       polygons at production sample=5 (the whole polygon fit in one
+       batch). The cell-budget knob actually bites on the D2 cross180_thin
+       worst case at sample=1.
+    -- New verification artefacts:
+       * dev2026/scripts/profile_cross180_thin.py — required §5 pre-work
+         cProfile spike (--repo-root respected per codex's fix), runs
+         the D2 archetype under cProfile and dumps pstats + top frames
+         for PR2 reviewer baseline.
+       * dev2026/scripts/benchmark_long_polyline.py — P-Bench-1 driver
+         with --style sparse|dense. Sparse style (2-vertex wide span)
+         exercises the asymptotic O(n²) → O(n) regime the plan §8 ≥3×
+         target refers to; dense style (n input vertices, small span)
+         tests segment-level appends. Default is sparse so the §8
+         acceptance is measurable.
+       * dev2026/scripts/benchmark_polygon_shapes.py — P-Bench-2 driver
+         with concrete §12 acceptance thresholds (thin ≤ 0.5 s, coastal
+         ≤ 1.5 s, cross180_thin ≤ 30 s + ≤ 2000 MB RSS). Shapes are
+         built from `probe_polygon_cap_shapes.py`'s D2 constructors
+         (`_dense_rect`, `_thin_rect`, `_coastal_jagged`,
+         `_cross180_parts`) so mask ratios match D2 (~0.04 thin, ~0.6
+         coastal, ~0.07 cross180) — rectangles were used in an earlier
+         v0.5.4 draft but inflated harvest RSS by ~10× because mask=1.0.
+         Defaults to --sample 1 so the plan thresholds (which were
+         derived from D2's sample=1 conditions) actually apply.
+       * verify_polygon_meridian.py T7 — D2 cross180_thin regression case.
+    -- TESTING.md Phase F repurposed for H9 long-polyline bench; new
+       Phase G for polygon redesign + cProfile snapshot + T7 result;
+       new Phase H for the §6 PR3 cap-revisit decision.
+    -- Mac verification completed:
+       * `uv run --group dev pytest tests/ -q` PASS
+       * `verify_polygon_meridian.py` PASS (T1–T7)
+       * `verify_polyhandler_endpoint.py` PASS
+       * `benchmark_polygon_shapes.py --trials 3` PASS for all archetypes
+         (`thin_ribbon 0.121 s / 5.8 MB`, `coastal 0.127 s / 51.8 MB`,
+         `cross180_thin 4.115 s / 203.6 MB`)
+       * Phase H decision: default `GEBCO_MAX_POLYGON_CELLS` tightened
+         from provisional `2e9` to `5e7`.
+
+#### ver 0.5.6 Cross-180 correctness fix + deploy cleanup
+
+    -- Fix cross-180 antimeridian line reads in non-`zonly` modes: the old
+       int16 cell-index buffer wrapped wide bboxes to the wrong ocean. The
+       line path now uses int64 indices, so 179°E→180° and 179°E→-180°
+       return the same depths again.
+    -- Apply `truncate` / `lon360` normalization to the single-point branch,
+       so one-point queries echo coordinates in the same convention as
+       multi-point line queries.
+    -- Reuse the touched-chunk read path for cross-180 non-`zonly` lines,
+       so short antimeridian transects are no longer rejected by the old
+       bbox-only 413 guard. Large lines still fail with a chunk-budget 413.
+    -- Remove the xmeridian divide-by-zero warning on horizontal segments by
+       computing the anti-meridian delta lazily.
+    -- Add `pyproj` to the dev2026 tooling env so the verification and
+       benchmark scripts can run in a clean `uv sync`.
+    -- Add regression coverage for the antimeridian overflow, the single-point
+       output normalization, and the chunk-read guard path.
+    -- Document the fix set in `specs/bug_report_20260603.md` for future
+       review / deploy handoff.
+
+#### ver 0.5.5 Line / MultiLine sparse-read redesign + observability
+
+    -- Add `src/line_planner.py` as the single source of truth for the
+       sample=1 line-cell walk used by `zprofile()` and the dev2026
+       investigation / prototype scripts.
+    -- Integrate a first-pass sparse line reader into `src.zprofile`
+       for `mode=zonly` line / MultiLineString requests. Large line
+       transects now read only touched chunks instead of materialising
+       the entire enclosing bbox before gathering touched cells.
+    -- Cache a raw `zarr.Array` handle for `elevation` in FastAPI
+       lifespan (`config.elev_zarr`) so the production sparse reader
+       reaches parity with the raw prototype path (~21.6–21.8 ms
+       read-stage on q5/q8 benchmark cases).
+    -- Add new env knobs:
+       * `GEBCO_MAX_LINE_CHUNKS` (default `64`) for sparse line guard
+       * `GEBCO_LINE_SPARSE_MIN_CELLS` (default `1_000_000`) for the
+         short-line fallback to the legacy bbox-materialise path
+    -- `BboxTooLarge` now carries `kind` (`bbox_cells`, `line_chunks`,
+       `polygon_cells`), and HTTP 413 responses include that kind for
+       client-side branching and log aggregation.
+    -- Add W3 observability plumbing:
+       * `zprofile(..., stats_out=...)`
+       * `polyhandler(..., stats_out=...)`
+       * per-request structured logs now optionally include `line_stats`
+         (sampled by `GEBCO_LOG_SAMPLE_RATE`)
+       * MultiLineString aggregates include `multi_parts`,
+         `touched_chunks_sum/max`, `bbox_subset_cells_sum`,
+         `projected_bytes_sum/max`, `output_rows_sum/max`, `any_sparse`
+    -- New tests:
+       * `tests/test_line_planner.py`
+       * `tests/test_line_observability.py`
+       * sparse fallback / `kind` assertions in zprofile + bbox guard tests
+    -- Investigation / prototype artefacts added:
+       * `dev2026/scripts/investigate_line_path_caps.py`
+       * `dev2026/scripts/prototype_sparse_line_read.py`
+       * `specs/v0.5.5_line_path_redesign_plan.md`
+    -- Verification:
+       * targeted pytest (`line_planner`, `zprofile`, `bbox_guard`,
+         `line_observability`, `polyhandler`) PASS
+       * `verify_polygon_meridian.py` PASS
+       * `verify_polyhandler_endpoint.py` PASS
+    -- Production rollout outcome (`2026-05-31`):
+       * VM34 (`ecodata`) and VM37 (`api.odb`) are both now on branch
+         `gebco_2026_perf_v054`, revision `ad4179c`, served from the
+         root repo via pm2 → `./.venv/bin/gunicorn`
+       * the original near-cap `Q8` diagonal transect now returns `200`
+         on both public sites instead of the v0.5.4-era premature `413`
+       * rollout caveat learned the hard way: if `ps -ef` still shows a
+         stale `/home/odbadmin/.pyenv/.../gunicorn` bound to `8013`, you
+         are not testing the intended deployment even if the repo checkout
+         is correct
+       * `dev2026/scripts/api_compare_v054_vs_v052.py` is now a generic
+         public A/B smoke harness despite its historical filename
+       * temporary frontend-compatibility exception on VM34 only:
+         `GEBCO_MAX_POLYGON_CELLS=2000000000` in `.env` so the ODB map
+         frontend receives data instead of an unhandled `413` on very
+         large polygons. VM37 keeps the stricter branch default `5e7`.
+
+#### ver 0.5.7 S1 security: `jsonsrc` SSRF error-message oracle 20260922
+
+    -- STATUS (as of 2026-12-24): DEPLOYED to production, NOT tagged.
+       "Running in production", "merged to `main`" and "released" are
+       three separate states — do not read any one of them as another.
+       * running on VM34 + VM37 from branch `gebco_2026_perf_v054` at merge
+         commit `865a794` (PR #3; PR #2 merged earlier as `05b77a4`),
+         confirmed by a read-only audit on `2026-12-24` after the
+         `2026-12-11` reboot of both VMs
+       * there is **no `v0.5.7` Git tag** (nor a `v0.5.6` one; the newest
+         tag in the repo is `v0.5.5`), and no GitHub release for either
+       * `main` was still `1cb09e2` (the v0.5.2 line) at that audit, because
+         PR #2 / PR #3 / PR #4 all targeted `gebco_2026_perf_v054`. The
+         v0.5.3–v0.5.7 line reaches `main` through the separate
+         `integration/v057-main` integration recorded at the end of this
+         file — a code-baseline change only. The deployed revision stays
+         `865a794` until someone actually deploys a newer one.
+
+    -- Incident: `/gebco?jsonsrc=<url>` distinguished DNS failure,
+       SSRF block and non-JSON upstream by error text, making it an
+       internal hostname-existence oracle
+       (`specs/security/2026-09-22_jsonsrc_ssrf_error_oracle_evidence.md`).
+    -- Every remote-path failure now returns one fixed response:
+       `HTTP 400 {"Error":"jsonsrc could not be retrieved"}` (42 bytes).
+    -- `src/jsonsrc.py`:
+       * `JsonSrcError` split into `public_message` (client-facing) and
+         `reason` / `host` / `detail` (server-side only)
+       * new `RemoteJsonSrcError` for every remote failure class
+       * new `_normalize_host()` — trailing-dot strip, casefold, IDN →
+         punycode, canonical IP literals, checked before the SSRF guard
+       * IP literals no longer round-trip through DNS
+       * `requests` timeouts / connection errors / non-2xx statuses are
+         mapped to the fixed 400 instead of escaping as a 500
+    -- `gebco_app.py`: `_error_response(..., log_extra=)`; the
+       `JsonSrcError` handler returns `exc.public_message`, never
+       `str(exc)`.
+    -- Inline JSON errors, `jsonsrc is empty` and the
+       `GEBCO_JSONSRC_ALLOW_REMOTE=false` message are unchanged — none
+       of them is a remote-host oracle.
+    -- Unchanged: lon/lat, mode, line, polygon, Zarr and GEBCO data
+       behaviour; all seven H1 SSRF layers.
+    -- Residual risk: DNS rebinding is still NOT mitigated (the
+       validated address is not pinned to the connection). See
+       `specs/security/2026-09-22_jsonsrc_error_oracle_remediation.md`.
+    -- Review round 1 fixes:
+       * host normalisation now uses the `idna` package with
+         `uts46=True`, exactly as `requests`/`urllib3` do. The stdlib
+         `"idna"` codec (IDNA 2003) and `str.casefold()` both fold
+         `straße` to `strasse` while `requests` dials
+         `xn--strae-oqa` — the guard was validating a different host
+         from the one connected to.
+       * `urlparse()` and `.hostname` are now inside the guarded
+         block: `http://[::1` and `http://[not-an-ip]/` raised bare
+         `ValueError`s that reached the generic handler and echoed
+         the parser message, breaking the fixed public contract.
+       * endpoint tests moved onto a real ASGI `TestClient`.
+    -- Review round 2 fixes:
+       * strip exactly ONE trailing root dot; reject `host..` as
+         `invalid_host`. `rstrip(".")` folded it to `host` while
+         `requests` dials `host..` verbatim.
+       * `_resolved_addresses` now catches `UnicodeError`:
+         `socket.getaddrinfo` IDNA-encodes the name itself and raises
+         that, not `gaierror`, for an empty/over-long label
+         (`http://a..b.example/` leaked an 85-byte codec message).
+       * `_fetch_url` ends with a catch-all (`unexpected_error`):
+         `urllib3.exceptions.LocationParseError` is a `ValueError` but
+         NOT a `requests.RequestException` and escaped the handler
+         (`http://example.com../` leaked a 69-byte parse error).
+    -- Security follow-up: remote `jsonsrc` URL fetching is now opt-in;
+       the default is disabled and only an explicit
+       `GEBCO_JSONSRC_ALLOW_REMOTE=true` enables it. Inline JSON/GeoJSON
+       input is unchanged. This reduces exposure while DNS rebinding
+       mitigation remains a separate follow-up.
+    -- Dependencies (uv only): `idna` is now a direct dependency in the
+       root `pyproject.toml` / `uv.lock` because `src/jsonsrc.py` imports
+       it directly rather than relying on the `requests` transitive.
+       `pyproj` remains declared in that same root uv production
+       environment. The legacy `Pipfile` / `Pipfile.lock` /
+       `requirements.txt` are archived pre-v0.5.1 artefacts and are
+       intentionally NOT maintained or synchronized; see `AGENTS.md`
+       -> "Dependency workflow — uv only".
+    -- Verification (recorded at development time, 2026-09-22):
+       `uv run --group dev pytest tests/` → 162 passed (was 105);
+       `git diff --check` clean. That figure is the historical record of
+       that run and has not been re-measured since.
+    -- Production confirmation (2026-12-24, read-only, both VMs): remote
+       `jsonsrc=http://127.0.0.1/` returns HTTP 400
+       `{"Error":"remote jsonsrc is disabled (GEBCO_JSONSRC_ALLOW_REMOTE=false)"}`
+       because neither `.env` opts in; point query returns HTTP 200 with
+       `z=-1173`. Inline JSON and a small Polygon were exercised on the
+       deployment day. See `AGENTS.md` -> "Current deploy reality".
+
+#### Integration: v0.5.3–v0.5.7 into `main` 20261224
+
+    -- Scope: branch integration + current-state documentation only. No
+       runtime source, test, or dependency change. `integration/v057-main`
+       was created from `origin/main` (`1cb09e2`) and fast-forwarded to
+       `gebco_2026_perf_v054` at `c96e5ea`, so its tracked tree is identical
+       to the production branch's (equal tree hashes; `git diff` against the
+       production branch touches only the three docs listed below).
+    -- Why fast-forward: `main` was 0 ahead / 17 behind the production
+       branch and the merge-base WAS `origin/main`, so the complete
+       v0.5.3–v0.5.7 commit history transfers with no merge commit, no
+       squash, no rebase of a published branch and no conflict.
+    -- What this brings to `main`: the GEBCO_2026 Zarr rollout and the uv
+       production runtime; v0.5.3 hardening (`src/modes.py`,
+       `src/validation.py`, `src/jsonsrc.py`, `src/logger.py` + the
+       env-controlled caps); v0.5.4 polygon performance hardening
+       (`contains_xy` + cell-budget batching) and the `pyproj` distance
+       backend; v0.5.5 sparse line / `MultiLineString` chunk-aware reads
+       (`src/line_planner.py`); the v0.5.6 cross-180 int64 cell-index
+       correctness fix; and the v0.5.7 S1 `jsonsrc` SSRF error-oracle
+       remediation with remote URL fetching OFF by default (explicit
+       case-insensitive `true` required). Inline JSON / GeoJSON support is
+       unchanged. Root `pyproject.toml` and `uv.lock` both read `0.5.7`.
+    -- Documentation updated for the post-integration state (3 files):
+       * `AGENTS.md` — "Branch model" rewritten: `main` is a code baseline,
+         not a deployment pointer; `1cb09e2` named as the pre-v0.5.4
+         performance baseline revision; PR #4 (`c96e5ea`) recorded as
+         docs/metadata-only; the tag bullet now says "deployed but NOT
+         tagged" without the stale "NOT merged to `main`". "Current deploy
+         reality" gained an explicit note that history moved past the
+         deployed revision without a redeploy.
+       * `change_log.md` — the v0.5.7 STATUS block no longer says `main` is
+         15 commits behind; it now separates "in production" / "merged to
+         `main`" / "released", and points here.
+       * `specs/security/2026-09-22_jsonsrc_error_oracle_remediation.md` —
+         the "Merged to `main`" row records the audit-time state as of
+         `2026-12-24` and points at this integration.
+    -- Deployment: NONE. Both VMs still serve `865a794`. Merging this into
+       `main` neither deploys nor creates a tag; whether to cut a `v0.5.7`
+       tag is a deliberate human decision after the merge.
+    -- Verification (2026-12-24, local macOS, root uv env):
+       `git diff --check` clean; `uv lock --check` clean (Resolved 91
+       packages); `uv run --group dev pytest tests/` → 162 passed, 2
+       pre-existing `example`-deprecation warnings from `gebco_app.py`.
+       Large benchmarks and NetCDF/Zarr re-verification were deliberately
+       out of scope: the runtime tree is byte-identical to the production
+       branch already validated in `dev2026/TESTING.md`.
