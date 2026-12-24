@@ -47,14 +47,18 @@ gebco/
 
 * **main** — the stable code baseline. Through `1cb09e2` it carried the
   v0.5.2 line only (GEBCO_2026 rollout + deployment hardening + metadata
-  cleanup). The `integration/v057-main` integration — opened as a PR against
-  `main` on `2026-12-24`, fast-forwarded from `gebco_2026_perf_v054` at
-  `c96e5ea` — brings `main` up to the full v0.5.3–v0.5.7 line with a tracked
-  tree identical to the production branch's. **`main` is a code baseline, not
-  a deployment pointer**: merging it deploys nothing, and the VMs keep serving
-  whatever "Current deploy reality" records. For performance comparisons
-  against the pre-v0.5.4 code, use the revision `1cb09e2` directly (the
-  `gebco_main_bench` worktree pins it), not the tip of `main`.
+  cleanup). **It now carries the full v0.5.3–v0.5.7 line**, integrated via
+  PR #5 (`integration/v057-main`, fast-forwarded from `gebco_2026_perf_v054`
+  at `c96e5ea`) and merged on `2026-12-24` as `7a29412`. Its tracked tree
+  differs from the production branch's only in the three docs that record
+  current state. **`main` is a code baseline, not a deployment pointer**:
+  that merge deployed nothing, and the VMs keep serving whatever "Current
+  deploy reality" records. For performance comparisons against the
+  pre-v0.5.4 code, **check out the revision `1cb09e2` explicitly** — e.g.
+  `git worktree add --detach <path> 1cb09e2`. Do not rely on the
+  `gebco_main_bench` worktree to be that baseline: it has the `main`
+  *branch* checked out, not a pinned commit, so any `git pull` or
+  fast-forward there silently moves it off `1cb09e2`.
 * **gebco_2026_api** — historical upgrade branch used to develop and stage the
   GEBCO_2026 rollout before merge. Keep it until at least one full GEBCO
   release cycle because it captures the conversion/review history in a linear
