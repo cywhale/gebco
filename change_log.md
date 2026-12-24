@@ -488,9 +488,10 @@
        * `specs/security/2026-09-22_jsonsrc_error_oracle_remediation.md` —
          the "Merged to `main`" row records the audit-time state as of
          `2026-12-24` and points at this integration.
-    -- Deployment: NONE. Both VMs still serve `865a794`. Merging this into
-       `main` neither deploys nor creates a tag; whether to cut a `v0.5.7`
-       tag is a deliberate human decision after the merge.
+    -- Merged into `main` on `2026-12-24` as `7a29412` (PR #5).
+    -- Deployment: NONE. Both VMs still serve `865a794`. That merge neither
+       deployed anything nor created a tag; whether to cut a `v0.5.7` tag
+       remains a deliberate human decision.
     -- Verification (2026-12-24, local macOS, root uv env):
        `git diff --check` clean; `uv lock --check` clean (Resolved 91
        packages); `uv run --group dev pytest tests/` → 162 passed, 2
