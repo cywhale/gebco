@@ -1,8 +1,30 @@
 # Remediation: `jsonsrc` SSRF error-message oracle (v0.5.7 S1)
 
 Source report: `2026-09-22_jsonsrc_ssrf_error_oracle_evidence.md`.
-Branch: `security/jsonsrc-error-oracle-20260922` (from `a5d2a97`).
-Not deployed; no change to `main`.
+Developed on `security/jsonsrc-error-oracle-20260922` (from `a5d2a97`).
+
+## 0. Status — merged and deployed
+
+| | |
+| --- | --- |
+| Merged | PR #2 → `05b77a4`, PR #3 → `865a794`, both into `gebco_2026_perf_v054` |
+| Deployed | VM34 + VM37, `/home/odbadmin/python/gebco`, branch `gebco_2026_perf_v054` at `865a794` |
+| Merge date | 2026-09-22 (both PRs) |
+| Deployment date | 2026-09-22; deployment-session PM2 records show VM37 started at 15:41 UTC and VM34 at 15:42 UTC, with inline JSON and small-Polygon smoke tests |
+| Last audit | 2026-12-24, read-only, after both VMs rebooted 2026-12-11 |
+| Tagged | **No** — no `v0.5.7` tag (nor `v0.5.6`); newest tag is `v0.5.5` |
+| Merged to `main` | **No** — `main` is `1cb09e2`, 15 commits behind |
+
+The `2026-12-24` audit verified the revision from repo `HEAD`, the live
+process cwd/executable and API behaviour — not from `pm2 describe`
+metadata, which is stale on VM34 (see `AGENTS.md` -> "Current deploy
+reality" for that caveat). Read-only external smoke on both VMs:
+`jsonsrc=http://127.0.0.1/` → HTTP 400 with the remote-disabled body, and a
+point query → HTTP 200 `z=-1173`.
+
+**This does not mean SSRF is eliminated.** The error-message oracle in the
+source report is closed, and remote fetching is off by default as of
+v0.5.7, but the SSRF guard's DNS-rebinding gap is unchanged — see §7.
 
 ## 1. What changed
 

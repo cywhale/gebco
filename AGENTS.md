@@ -46,15 +46,27 @@ gebco/
 ## Branch model
 
 * **main** — merged stable line through v0.5.2 (GEBCO_2026 rollout +
-  deployment hardening + metadata cleanup). Use it as the conservative
-  baseline when reviewing v0.5.4/v0.5.5 performance work.
+  deployment hardening + metadata cleanup), at `1cb09e2`. Use it as the
+  conservative baseline when reviewing v0.5.4/v0.5.5 performance work.
+  **It is 15 commits behind production** and does NOT contain v0.5.4–v0.5.7:
+  do not read `main` as the deployed code.
 * **gebco_2026_api** — historical upgrade branch used to develop and stage the
   GEBCO_2026 rollout before merge. Keep it until at least one full GEBCO
   release cycle because it captures the conversion/review history in a linear
   branch.
-* **gebco_2026_perf_v054** — current production branch on both public VMs as of
-  `2026-05-31`. Contains v0.5.4 polygon performance hardening and v0.5.5 line /
-  MultiLineString sparse-read redesign.
+* **gebco_2026_perf_v054** — the production branch on both public VMs, at
+  `865a794` as audited on `2026-12-24`. Contains v0.5.4 polygon performance
+  hardening, v0.5.5 line / MultiLineString sparse-read redesign, the v0.5.6
+  cross-180 fix, and the v0.5.7 S1 `jsonsrc` SSRF error-oracle remediation
+  (PR #2 merged as `05b77a4`, PR #3 as `865a794`).
+* **security/jsonsrc-error-oracle-20260922** — merged into
+  `gebco_2026_perf_v054` via PR #2 and PR #3; its work is live. Kept as
+  review history, not as a deployment source.
+* **v0.5.7 is deployed but NOT tagged and NOT merged to `main`.** "Running in
+  production" and "released" are separate states here. The newest Git tag is
+  `v0.5.5` (on `1cbbabc`); **neither v0.5.6 nor v0.5.7 is tagged**, so tags
+  are not a reliable index of what is deployed — use this section and
+  "Current deploy reality" instead.
 * Historical: `dev/` keeps the 2022→2023 Jupyter record as-is. Don't port it
   forward; mirror the pattern in `dev2026/` (new dir per data-version bump).
 
@@ -319,7 +331,8 @@ production Zarr; the ice_surface variant is only useful for schema checks.
     * Verified deploy result on both public VMs (`api.odb`, `ecodata`) at
       `ad4179c`: the former near-cap `Q8` diagonal transect now returns
       `200` on both loopback and public endpoints rather than the
-      v0.5.4-era premature `413`.
+      v0.5.4-era premature `413`. (`ad4179c` was the v0.5.5-era revision;
+      production is now `865a794` — see "Current deploy reality".)
 
 13. **mode tokens are now a set, not a substring search** (v0.5.3 H4).
     `src/modes.py` exposes `parse_modes(mode_str) -> frozenset[str]` and
@@ -427,19 +440,22 @@ Used for 2026; reuse for 2027+.
 * `decode_cf=False` everywhere on read — z is raw int16 from the grid. Don't
   let xarray rescale or fillna; the production code assumes raw integers.
 
-## Current deploy reality (VM34 + VM37, 2026-05-31)
+## Current deploy reality (VM34 + VM37, audited 2026-12-24)
 
-Both public GEBCO API VMs are currently served from:
+Both GEBCO API VMs are currently served from (VM37 is public; VM34 is
+restricted by its NGINX allowlist):
 
 * checkout: `/home/odbadmin/python/gebco`
 * branch: `gebco_2026_perf_v054`
-* revision: `ad4179c` (v0.5.5 line sparse reads + observability) as
-  last *verified* on `2026-05-31`. `a5d2a97` (v0.5.6 cross-180 fix)
-  landed on the branch after that check and this file has not been
-  re-verified against the VMs since — confirm with the `pm2 describe`
-  command below before relying on it. The v0.5.7 S1 security branch
-  (`security/jsonsrc-error-oracle-20260922`) is NOT deployed.
-* runtime: root `.venv` built by `uv sync --python 3.11`
+* revision: `865a794` — v0.5.7 S1 `jsonsrc` SSRF error-oracle remediation
+  (PR #3 merge; PR #2 merged earlier as `05b77a4`). Verified on both VMs by
+  a read-only audit on `2026-12-24`, from repo `HEAD`, the live process
+  cwd/executable, and API behaviour. **Treat those three as the evidence**,
+  not `pm2 describe` revision metadata (see the PM2 caveat below).
+* last reboot: both VMs rebooted `2026-12-11`; the `2026-12-24` audit is a
+  post-reboot check that the service came back on the intended revision.
+* runtime: root `.venv` built by `uv sync --python 3.11`; Python 3.11,
+  Polars 1.26.0
 * polygon dependency: installed post-sync via
   `./scripts/install_polars_variant.sh auto`
 * process manager: `pm2`
@@ -449,17 +465,17 @@ Both public GEBCO API VMs are currently served from:
   * VM37 (`api.odb`): `API_SERVERS=https://api.odb.ntu.edu.tw`
   * VM34 (`ecodata`): `API_SERVERS=https://ecodata.odb.ntu.edu.tw`
   * both: `API_VERSION=1.1.0`, `GEBCO_LOG_SAMPLE_RATE=0`
-  * **temporary exception on VM34 only**: `GEBCO_MAX_POLYGON_CELLS=2000000000`
-    for frontend compatibility. Reason: the ODB map frontend currently assumes
-    large polygon requests either return data or a client-side size warning; it
-    does not yet handle backend `413` gracefully. Once the frontend handles
-    `413` correctly, remove this override and return VM34 to the branch default
-    (`5e7`).
+  * neither `.env` sets `GEBCO_JSONSRC_ALLOW_REMOTE`, so both VMs run on the
+    v0.5.7 default: **remote `jsonsrc` URL fetching is OFF** (see below)
+  * both use the branch default `GEBCO_MAX_POLYGON_CELLS=50000000` (`5e7`);
+    the `2026-12-24` audit found no override in either `.env`, PM2 environment,
+    or the running GEBCO process environment. The former VM34 `2e9` override
+    is no longer active.
 
 Quick verification command on either VM:
 
 ```bash
-pm2 describe gebco | egrep 'exec cwd|script path|script args|revision|branch'
+"$HOME/.npm-global/lib/node_modules/pm2/bin/pm2" describe gebco | egrep 'exec cwd|script path|script args|revision|branch'
 ```
 
 Expected signals for the current deployment:
@@ -474,15 +490,62 @@ Expected signals for the current deployment:
   `curl -sk --get 'https://127.0.0.1:8013/gebco' --data-urlencode 'lon=-155,-143,-131,-118,-105,-92' --data-urlencode 'lat=-30,-18,-6,6,18,28' --data-urlencode 'mode=zonly'`
   returns `200`
 
+### Remote `jsonsrc` is off in production (v0.5.7)
+
+Since v0.5.7 `GEBCO_JSONSRC_ALLOW_REMOTE` defaults to **false** and only an
+explicit, case-insensitive `true` turns it on (`src/config._explicit_true_env`).
+Neither VM's `.env` sets it, so remote URL fetching is disabled on both.
+The read-only audit on `2026-12-24` confirmed, from outside, on both VMs:
+
+* `jsonsrc=http://127.0.0.1/` → HTTP `400`,
+  `{"Error":"remote jsonsrc is disabled (GEBCO_JSONSRC_ALLOW_REMOTE=false)"}`
+* point query → HTTP `200`, `z=-1173`
+
+**Inline JSON and GeoJSON are unaffected by this switch** — they never touch
+the URL path. Inline JSON and a small Polygon were both exercised on the
+deployment day, `2026-09-22` (the PM2 deployment records show VM37 started at
+15:41 UTC and VM34 at 15:42 UTC). Note the public body above is the
+*remote-disabled* message,
+which is a deployment constant and deliberately distinct from the fixed
+`{"Error":"jsonsrc could not be retrieved"}` returned once remote fetching is
+enabled; see invariant 15 and the remediation spec for why that is not an
+oracle.
+
+### VM34 PM2 metadata caveat (maintenance only — do not "fix" it)
+
+On VM34, `pm2 describe gebco` reports a stale `revision` of `ad4179c`. The
+repo `HEAD`, the running process cwd/executable and the API behaviour all
+agree on `865a794`; the metadata is simply not refreshed. VM34 also runs PM2
+daemon `6.0.14` against a local CLI `5.3.0` and has shown a
+"process list unsynchronized" warning.
+
+**Do not run `pm2 update` or `pm2 save` to tidy this.** Both would restart or
+rewrite the saved process list on a live public VM. This is recorded as a
+known maintenance caveat to schedule deliberately, not a deployment fault.
+When auditing, trust repo `HEAD` + process cwd/executable + API behaviour over
+`pm2 describe` revision fields.
+
+### VM34 NGINX allowlist
+
+VM34's `/gebco` location sits behind an internal/explicit-IP allowlist in
+NGINX. The configuration was not changed by this work. Expect public probes
+of `ecodata` to be filtered there before they reach gunicorn.
+
 **Stale-runtime detection (not a supported deployment).** If you see
-`.stage_v051` or `.stage_v055` in `exec cwd`, you're looking at a historical
-staging checkout. If you still see `/home/odbadmin/.pyenv/.../gunicorn`,
+`.stage_v051`, `.stage_v054` or `.stage_v055` in `exec cwd`, you're looking at
+a historical staging checkout. If you still see `/home/odbadmin/.pyenv/.../gunicorn`,
 you're looking at a stale legacy process and **not** the intended
 deployment — the supported runtime is always `./.venv/bin/gunicorn` from the
 root `uv` env. This exact mismatch caused the first false-negative
 `Q4 lon360` diagnosis during the VM34 rollout. Use it to *identify* a stale
 process; do not remove `pyenv` itself from the VM, it is an unrelated
 interpreter manager.
+
+**Unused historical staging directories.** VM37 still has untracked
+`.stage_v051/` and `.stage_v054/`; VM34 still has `.stage_v055/`. The
+`2026-12-24` audit confirmed none of them is the serving cwd — both VMs run
+from the repo root. They are historical leftovers, **not** in use and **not**
+scheduled for deletion by this work; leave them in place.
 
 ## Where to ask "what did the last agent do?"
 

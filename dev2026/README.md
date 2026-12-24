@@ -284,9 +284,19 @@ The production deployment path is now:
 
 ```bash
 cd ..
-uv sync --python 3.11
-./scripts/install_polars_variant.sh auto
+"$HOME/.local/bin/uv" sync --frozen --python 3.11
+UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
 ```
+
+> **Non-interactive SSH may not find `uv`.** `uv` lives in `~/.local/bin`,
+> which a non-interactive `ssh host '<command>'` PATH often omits, so the
+> commands above fail with `uv: command not found` even though they work in
+> an interactive login shell. Call it by absolute path, or export it once:
+>
+> ```bash
+> "$HOME/.local/bin/uv" sync --frozen --python 3.11
+> UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
+> ```
 
 Why the second step exists:
 
@@ -380,17 +390,31 @@ cutover recipe; current production no longer serves from `.stage_v051`.
 On VM37, the quickest check is:
 
 ```bash
-pm2 describe gebco | egrep 'exec cwd|script path|script args|revision|branch'
+"$HOME/.npm-global/lib/node_modules/pm2/bin/pm2" describe gebco | egrep 'exec cwd|script path|script args|revision|branch'
 ```
+
+The non-interactive SSH shell may not include `uv` or `pm2` in `PATH`; use
+the explicit paths shown here for remote commands.
 
 For the current production runtime, expect:
 
 * `exec cwd` under `~/python/gebco`
 * `script args` containing `./.venv/bin/gunicorn`
-* `branch = gebco_2026_perf_v054` (as of the v0.5.5 rollout)
+* `branch = gebco_2026_perf_v054`
 
-If you instead see `.stage_v051`, you're looking at the temporary staging
-checkout used during the GEBCO_2026 cutover. In either case, seeing
+> **Do not trust the `revision` field.** On VM34 `pm2 describe` still reports
+> `ad4179c` while the repo, the running process and the API all agree on
+> `865a794` (audited `2026-12-24`). Verify the revision from repo `HEAD` plus
+> the process cwd/executable plus API behaviour instead. VM34 also runs PM2
+> daemon `6.0.14` against CLI `5.3.0` and may print a "process list
+> unsynchronized" warning; do **not** run `pm2 update` or `pm2 save` to clear
+> it on a live VM. `AGENTS.md` -> "Current deploy reality" is the authority
+> for deployed state.
+
+If you instead see `.stage_v051`, `.stage_v054` (VM37) or `.stage_v055`
+(VM34), you're looking at an unused historical staging checkout — none of
+them is the serving cwd, and none is slated for deletion here. In either
+case, seeing
 `./.venv/bin/gunicorn` means `pm2` is serving the supported root-`uv`
 runtime. A `/home/odbadmin/.pyenv/.../gunicorn` path is the opposite
 signal — a stale legacy process left over from before v0.5.1, useful only

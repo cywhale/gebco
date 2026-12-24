@@ -979,6 +979,13 @@ uv run --group dev pytest tests/ -q
 
 ## Phase I — v0.5.5 line sparse-read rollout and public parity
 
+> **Historical record of the v0.5.5 rollout (`2026-05-26` → `2026-05-31`).**
+> "now", "current" and "final deployed state" below describe the state at
+> that time, not today. Production has since moved on through v0.5.6 and
+> v0.5.7 and is at `865a794` as audited on `2026-12-24`; `AGENTS.md` ->
+> "Current deploy reality" is the authority for the deployed state. The
+> measurements and revisions here are left exactly as recorded.
+
 This phase covers the post-v0.5.4 line-path redesign (`gebco_2026_perf_v054`)
 that changed the effective line cap behaviour. The important operational fact
 is that **both public VMs now run the same v0.5.5 code path**:
