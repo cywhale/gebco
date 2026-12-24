@@ -13,7 +13,7 @@ Developed on `security/jsonsrc-error-oracle-20260922` (from `a5d2a97`).
 | Deployment date | 2026-09-22; deployment-session PM2 records show VM37 started at 15:41 UTC and VM34 at 15:42 UTC, with inline JSON and small-Polygon smoke tests |
 | Last audit | 2026-12-24, read-only, after both VMs rebooted 2026-12-11 |
 | Tagged | **No** — no `v0.5.7` tag (nor `v0.5.6`); newest tag is `v0.5.5` |
-| Merged to `main` | **No** — `main` is `1cb09e2`, 15 commits behind |
+| Merged to `main` | Not at the time of this audit (`main` was `1cb09e2`). PR #2 / PR #3 / PR #4 all targeted `gebco_2026_perf_v054`; the v0.5.3–v0.5.7 line reaches `main` via the later `integration/v057-main` PR, which changes the code baseline only and deploys nothing |
 
 The `2026-12-24` audit verified the revision from repo `HEAD`, the live
 process cwd/executable and API behaviour — not from `pm2 describe`

@@ -361,17 +361,21 @@
 
 #### ver 0.5.7 S1 security: `jsonsrc` SSRF error-message oracle 20260922
 
-    -- STATUS (as of 2026-12-24): DEPLOYED to production, NOT tagged, NOT
-       merged to `main`. These are three separate states — do not read
-       "running in production" as "released".
+    -- STATUS (as of 2026-12-24): DEPLOYED to production, NOT tagged.
+       "Running in production", "merged to `main`" and "released" are
+       three separate states — do not read any one of them as another.
        * running on VM34 + VM37 from branch `gebco_2026_perf_v054` at merge
          commit `865a794` (PR #3; PR #2 merged earlier as `05b77a4`),
          confirmed by a read-only audit on `2026-12-24` after the
          `2026-12-11` reboot of both VMs
        * there is **no `v0.5.7` Git tag** (nor a `v0.5.6` one; the newest
-         tag in the repo is `v0.5.5`)
-       * `main` is still `1cb09e2` (v0.5.2 line), 15 commits behind
-         production; PR #2 and PR #3 went to `gebco_2026_perf_v054` only
+         tag in the repo is `v0.5.5`), and no GitHub release for either
+       * `main` was still `1cb09e2` (the v0.5.2 line) at that audit, because
+         PR #2 / PR #3 / PR #4 all targeted `gebco_2026_perf_v054`. The
+         v0.5.3–v0.5.7 line reaches `main` through the separate
+         `integration/v057-main` integration recorded at the end of this
+         file — a code-baseline change only. The deployed revision stays
+         `865a794` until someone actually deploys a newer one.
 
     -- Incident: `/gebco?jsonsrc=<url>` distinguished DNS failure,
        SSRF block and non-JSON upstream by error text, making it an
@@ -446,3 +450,51 @@
        because neither `.env` opts in; point query returns HTTP 200 with
        `z=-1173`. Inline JSON and a small Polygon were exercised on the
        deployment day. See `AGENTS.md` -> "Current deploy reality".
+
+#### Integration: v0.5.3–v0.5.7 into `main` 20261224
+
+    -- Scope: branch integration + current-state documentation only. No
+       runtime source, test, or dependency change. `integration/v057-main`
+       was created from `origin/main` (`1cb09e2`) and fast-forwarded to
+       `gebco_2026_perf_v054` at `c96e5ea`, so its tracked tree is identical
+       to the production branch's (equal tree hashes; `git diff` against the
+       production branch touches only the three docs listed below).
+    -- Why fast-forward: `main` was 0 ahead / 17 behind the production
+       branch and the merge-base WAS `origin/main`, so the complete
+       v0.5.3–v0.5.7 commit history transfers with no merge commit, no
+       squash, no rebase of a published branch and no conflict.
+    -- What this brings to `main`: the GEBCO_2026 Zarr rollout and the uv
+       production runtime; v0.5.3 hardening (`src/modes.py`,
+       `src/validation.py`, `src/jsonsrc.py`, `src/logger.py` + the
+       env-controlled caps); v0.5.4 polygon performance hardening
+       (`contains_xy` + cell-budget batching) and the `pyproj` distance
+       backend; v0.5.5 sparse line / `MultiLineString` chunk-aware reads
+       (`src/line_planner.py`); the v0.5.6 cross-180 int64 cell-index
+       correctness fix; and the v0.5.7 S1 `jsonsrc` SSRF error-oracle
+       remediation with remote URL fetching OFF by default (explicit
+       case-insensitive `true` required). Inline JSON / GeoJSON support is
+       unchanged. Root `pyproject.toml` and `uv.lock` both read `0.5.7`.
+    -- Documentation updated for the post-integration state (3 files):
+       * `AGENTS.md` — "Branch model" rewritten: `main` is a code baseline,
+         not a deployment pointer; `1cb09e2` named as the pre-v0.5.4
+         performance baseline revision; PR #4 (`c96e5ea`) recorded as
+         docs/metadata-only; the tag bullet now says "deployed but NOT
+         tagged" without the stale "NOT merged to `main`". "Current deploy
+         reality" gained an explicit note that history moved past the
+         deployed revision without a redeploy.
+       * `change_log.md` — the v0.5.7 STATUS block no longer says `main` is
+         15 commits behind; it now separates "in production" / "merged to
+         `main`" / "released", and points here.
+       * `specs/security/2026-09-22_jsonsrc_error_oracle_remediation.md` —
+         the "Merged to `main`" row records the audit-time state as of
+         `2026-12-24` and points at this integration.
+    -- Deployment: NONE. Both VMs still serve `865a794`. Merging this into
+       `main` neither deploys nor creates a tag; whether to cut a `v0.5.7`
+       tag is a deliberate human decision after the merge.
+    -- Verification (2026-12-24, local macOS, root uv env):
+       `git diff --check` clean; `uv lock --check` clean (Resolved 91
+       packages); `uv run --group dev pytest tests/` → 162 passed, 2
+       pre-existing `example`-deprecation warnings from `gebco_app.py`.
+       Large benchmarks and NetCDF/Zarr re-verification were deliberately
+       out of scope: the runtime tree is byte-identical to the production
+       branch already validated in `dev2026/TESTING.md`.

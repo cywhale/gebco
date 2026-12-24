@@ -45,28 +45,40 @@ gebco/
 
 ## Branch model
 
-* **main** — merged stable line through v0.5.2 (GEBCO_2026 rollout +
-  deployment hardening + metadata cleanup), at `1cb09e2`. Use it as the
-  conservative baseline when reviewing v0.5.4/v0.5.5 performance work.
-  **It is 15 commits behind production** and does NOT contain v0.5.4–v0.5.7:
-  do not read `main` as the deployed code.
+* **main** — the stable code baseline. Through `1cb09e2` it carried the
+  v0.5.2 line only (GEBCO_2026 rollout + deployment hardening + metadata
+  cleanup). The `integration/v057-main` integration — opened as a PR against
+  `main` on `2026-12-24`, fast-forwarded from `gebco_2026_perf_v054` at
+  `c96e5ea` — brings `main` up to the full v0.5.3–v0.5.7 line with a tracked
+  tree identical to the production branch's. **`main` is a code baseline, not
+  a deployment pointer**: merging it deploys nothing, and the VMs keep serving
+  whatever "Current deploy reality" records. For performance comparisons
+  against the pre-v0.5.4 code, use the revision `1cb09e2` directly (the
+  `gebco_main_bench` worktree pins it), not the tip of `main`.
 * **gebco_2026_api** — historical upgrade branch used to develop and stage the
   GEBCO_2026 rollout before merge. Keep it until at least one full GEBCO
   release cycle because it captures the conversion/review history in a linear
   branch.
-* **gebco_2026_perf_v054** — the production branch on both public VMs, at
-  `865a794` as audited on `2026-12-24`. Contains v0.5.4 polygon performance
-  hardening, v0.5.5 line / MultiLineString sparse-read redesign, the v0.5.6
-  cross-180 fix, and the v0.5.7 S1 `jsonsrc` SSRF error-oracle remediation
-  (PR #2 merged as `05b77a4`, PR #3 as `865a794`).
+* **gebco_2026_perf_v054** — the production branch on both public VMs. The
+  VMs serve `865a794`, as audited on `2026-12-24`; the branch head has since
+  advanced to `c96e5ea` (PR #4 — docs and package metadata only, **not
+  redeployed**). Contains v0.5.4 polygon performance hardening, v0.5.5 line /
+  MultiLineString sparse-read redesign, the v0.5.6 cross-180 fix, and the
+  v0.5.7 S1 `jsonsrc` SSRF error-oracle remediation (PR #2 merged as
+  `05b77a4`, PR #3 as `865a794`).
 * **security/jsonsrc-error-oracle-20260922** — merged into
   `gebco_2026_perf_v054` via PR #2 and PR #3; its work is live. Kept as
   review history, not as a deployment source.
-* **v0.5.7 is deployed but NOT tagged and NOT merged to `main`.** "Running in
-  production" and "released" are separate states here. The newest Git tag is
-  `v0.5.5` (on `1cbbabc`); **neither v0.5.6 nor v0.5.7 is tagged**, so tags
-  are not a reliable index of what is deployed — use this section and
-  "Current deploy reality" instead.
+* **docs/v057-deployment-state-alignment** — merged into
+  `gebco_2026_perf_v054` via PR #4 (`c96e5ea`). Docs and package metadata
+  only; no runtime change and no redeploy.
+* **v0.5.7 is deployed but NOT tagged.** "Running in production", "merged"
+  and "released" are three separate states here. The newest Git tag is
+  `v0.5.5` (on `1cbbabc`); **neither v0.5.6 nor v0.5.7 is tagged**, and
+  there is no GitHub release for either — so tags are not a reliable index
+  of what is deployed. Use this section and "Current deploy reality"
+  instead. Whether to cut a `v0.5.7` tag after the `main` integration lands
+  is a deliberate human decision, not something an agent should do.
 * Historical: `dev/` keeps the 2022→2023 Jupyter record as-is. Don't port it
   forward; mirror the pattern in `dev2026/` (new dir per data-version bump).
 
@@ -452,6 +464,10 @@ restricted by its NGINX allowlist):
   a read-only audit on `2026-12-24`, from repo `HEAD`, the live process
   cwd/executable, and API behaviour. **Treat those three as the evidence**,
   not `pm2 describe` revision metadata (see the PM2 caveat below).
+  Git history has since moved past this revision without a redeploy: PR #4
+  (`c96e5ea`) and the `main` integration built on it are docs and package
+  metadata only. **`865a794` remains the deployed revision until someone
+  deploys a newer one.**
 * last reboot: both VMs rebooted `2026-12-11`; the `2026-12-24` audit is a
   post-reboot check that the service came back on the intended revision.
 * runtime: root `.venv` built by `uv sync --python 3.11`; Python 3.11,
