@@ -359,7 +359,19 @@
          frontend receives data instead of an unhandled `413` on very
          large polygons. VM37 keeps the stricter branch default `5e7`.
 
-#### ver 0.5.7 (UNRELEASED) S1 security: `jsonsrc` SSRF error-message oracle 20260922
+#### ver 0.5.7 S1 security: `jsonsrc` SSRF error-message oracle 20260922
+
+    -- STATUS (as of 2026-12-24): DEPLOYED to production, NOT tagged, NOT
+       merged to `main`. These are three separate states — do not read
+       "running in production" as "released".
+       * running on VM34 + VM37 from branch `gebco_2026_perf_v054` at merge
+         commit `865a794` (PR #3; PR #2 merged earlier as `05b77a4`),
+         confirmed by a read-only audit on `2026-12-24` after the
+         `2026-12-11` reboot of both VMs
+       * there is **no `v0.5.7` Git tag** (nor a `v0.5.6` one; the newest
+         tag in the repo is `v0.5.5`)
+       * `main` is still `1cb09e2` (v0.5.2 line), 15 commits behind
+         production; PR #2 and PR #3 went to `gebco_2026_perf_v054` only
 
     -- Incident: `/gebco?jsonsrc=<url>` distinguished DNS failure,
        SSRF block and non-JSON upstream by error text, making it an
@@ -424,5 +436,13 @@
        `requirements.txt` are archived pre-v0.5.1 artefacts and are
        intentionally NOT maintained or synchronized; see `AGENTS.md`
        -> "Dependency workflow — uv only".
-    -- Verification: `uv run --group dev pytest tests/` → 162 passed
-       (was 105); `git diff --check` clean. Not deployed.
+    -- Verification (recorded at development time, 2026-09-22):
+       `uv run --group dev pytest tests/` → 162 passed (was 105);
+       `git diff --check` clean. That figure is the historical record of
+       that run and has not been re-measured since.
+    -- Production confirmation (2026-12-24, read-only, both VMs): remote
+       `jsonsrc=http://127.0.0.1/` returns HTTP 400
+       `{"Error":"remote jsonsrc is disabled (GEBCO_JSONSRC_ALLOW_REMOTE=false)"}`
+       because neither `.env` opts in; point query returns HTTP 200 with
+       `z=-1173`. Inline JSON and a small Polygon were exercised on the
+       deployment day. See `AGENTS.md` -> "Current deploy reality".

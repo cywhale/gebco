@@ -1,6 +1,6 @@
 [project]
 name = "gebco-api"
-version = "0.5.3"
+version = "0.5.7"
 description = "Production runtime for the GEBCO bathymetry FastAPI service."
 requires-python = ">=3.11,<3.12"
 dependencies = [
