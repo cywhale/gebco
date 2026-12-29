@@ -1134,3 +1134,360 @@ Operational decision taken on `2026-05-31`:
 
 This is an intentionally asymmetric policy and should be revisited after the
 frontend adds explicit `413` handling.
+
+---
+
+## Phase J — v0.5.8 geometry correctness, Round 1 (2026-12-29, UNRELEASED)
+
+Local macOS (arm64), root uv env, Python 3.11. Baseline: v0.5.7 (`de5abd5`).
+
+### J1. Unit and endpoint tests against an independent oracle
+
+```bash
+uv run --group dev pytest tests/
+```
+
+`tests/oracle.py` uses no production transform and no shapely. It works on a
+full-size synthetic grid in which z is computed from the cell indices.
+
+| Test file | v0.5.8 | same tests on v0.5.7 code |
+|---|---|---|
+| `test_geometry_lines.py` | 477 passed | 241 failed, 236 passed |
+| `test_geometry_polygons.py` | 310 passed | 133 failed, 177 passed |
+| `test_input_validation.py` | 96 passed | 63 failed, 33 passed |
+| earlier tests | 162 passed | 162 passed |
+
+### J2. Rows returned from the real GEBCO_2026 store, before / after
+
+| Request (latitude 9.002, or 9..9.05 for polygons at `sample=1`) | v0.5.7 | v0.5.8 |
+|---|---|---|
+| line 180 -> -179.95, `zonly` | 86,414 | 14 |
+| line 180 -> -179.95, with distance | HTTP 500 | 14 |
+| line -0.05 -> 0 -> 0.05 | 86,427 | 27 |
+| line -180 -> 180 | HTTP 400 (NaN text) | 2 |
+| polygon 179.95..180 | 1,036,656 | 144 |
+| polygon -180.05..-179.95 | 144 | 288 |
+| polygon -180..180, 0.01° high, `sample=5` | HTTP 500 | 17,280 |
+| 24x24-cell square with a 12x12 hole, at 121° / 0° / 180° | see spec P3 | 432 / 432 / 432 |
+
+### J3, J4. Comparison with v0.5.7 on the real store
+
+Round 1 measured these with ad-hoc scripts that were not kept in the
+repository: 2,244,639 rows from 400 lines and 240 polygons identical; 13 of
+205 slanted polygons different by one cell, all 13 judged right. They are
+replaced by the reproducible script in Phase K, which uses the same line set,
+new polygon sets and further cases, so its totals differ.
+
+### J5. Existing scripts
+
+`verify_polyhandler_endpoint.py` (T1, T4) and `verify_polygon_meridian.py`
+(T1–T7), run from `dev2026/`: all OK. `uv lock --check` is clean in both
+projects. These compare data versions and do not prove location; J1 does.
+
+Not run: VM or production requests, multi-worker load, NetCDF
+re-verification (the store and the conversion are unchanged).
+
+---
+
+## Phase K — v0.5.8 Round 2: aliases, distance, 180° edges (2026-12-29, UNRELEASED)
+
+macOS arm64, root uv env: Python 3.11, numpy / pyproj / shapely as in
+`uv.lock`, `data/GEBCO_2026_sub_ice_topo.zarr`. Decisions D1–D5 are in the spec.
+
+### K1. Unit and endpoint tests
+
+```bash
+uv run --group dev pytest tests/
+```
+
+1,282 passed, with the local Polars 1.41.2 and again with 1.26.0, the version
+on the VMs (`uv run --no-sync --with polars==1.26.0 pytest tests/`; the
+project environment is not changed). Two warnings remain, both the known `example` deprecation in
+`gebco_app.py`. The 36 pyproj warnings of Round 1 came from `tests/oracle.py`
+(`Geod.inv` on one-element arrays) and are gone; production uses
+`Geod.line_lengths`, which does not take that path.
+
+| New test file | Round 2 | same tests on Round 1 code |
+|---|---|---|
+| `test_longitude_policy.py` (R1, R3) | 180 passed | 97 failed, 83 passed |
+| `test_distance.py` (R2) | 48 passed | 11 failed, 37 passed |
+| `test_openapi.py` (R4, OpenAPI) | 9 passed | 7 failed, 2 passed |
+
+`tests/oracle.py` no longer allows 0.36 km at a seam: every step must match
+WGS84 within 1e-9 km, and so must the sum.
+
+### K2. Reported cases, before and after (real store, latitude 9.002)
+
+| Case | Round 1 | Round 2 |
+|---|---|---|
+| point -0.025 / 359.975, z | 193 / 186 | 193 / 193 |
+| line to 0.025 from -0.025 / 359.975, rows | 14 / 13 | 14 / 14 |
+| lines ending on grid lines whose z differ by spelling (own sample) | 22 of 60 | 0 of 60 |
+| rectangle through cell centres, signed / 0–360, cells | 84 / 96 | 84 / 84 |
+| 180 → 360, line / polygon | E / W | W / W |
+| -180 → -360, line / polygon | W / E | E / E |
+| `distance` sum, -0.05 → 0.05 | 10.99573663 (-0.11453892) | 11.11027556 (0) |
+| `distance` sum, 0.05 → -0.05 | 10.99573663 (+0.11453892) | 10.88119771 (0) |
+| `distance` sum, [-0.001, 0.05] x 5 | 48.98142514 (-0.57269462) | 49.55411975 (0) |
+| `distance` sum, [179.999, -179.95] x 5 | 52.64667068 (-0.57269462) | 53.21936530 (0) |
+
+In brackets: error against the WGS84 length of the rows returned, km.
+
+### K3. Reproducible comparison with v0.5.7
+
+```bash
+mkdir -p /tmp/gebco_v057 && git archive de5abd5 | tar -x -C /tmp/gebco_v057
+uv run python dev2026/scripts/verify_geometry_v058.py --baseline /tmp/gebco_v057
+```
+
+(The script was made stricter afterwards, see Phase L. These are the Round 2
+results.) Fixed seeds, summary output only, about 30 seconds. It fails (exit 1) when a
+signed request changes in any way that is not judged correct, when two
+spellings differ, or when a distance is off by 1e-8 km. Result: **PASS**.
+
+* 1,186 signed requests that v0.5.7 handled, 2,854,534 rows. They include
+  points and lines at multiples of 1, 0.5, 0.1, 0.05 and 0.01 degrees, dense
+  and sparse reads, all output modes, and polygons at strides 1/5/9.
+  Coordinates, z, order, row count and dtype are identical for every point
+  and line, and for 379 of 393 polygons.
+* 8 horizontal lines across a seam differ in `distance` only. Largest error:
+  v0.5.7 0.116 km, v0.5.8 5e-12 km.
+* 14 slanted polygons across 180° differ, by 17 cells, all within 0.007 cell
+  of an edge. Exact rational arithmetic: v0.5.8 is right in all 17.
+* 240 GeoJSON shapes in signed and 0–360 spelling: identical.
+* The effect of a uniform grid-line rule (decision D5): table in the spec.
+
+### K4. Speed and memory (same script, medians in ms)
+
+| Case | rows | v0.5.7 | v0.5.8 |
+|---|---|---|---|
+| polygon 1°x1°, `sample=1` | 57,600 | 11.2 | 11.2 |
+| ribbon 60°x0.02°, `sample=1` | 72,000 | 14.1 | 15.4 |
+| polygon with 2,000 vertices | 180,960 | 27.2 | 27.3 |
+| polygon 20°x5° across 180°, `sample=1` | 5,760,000 | 737 | 748 |
+| line 0.1°, distance / `zonly` | 26 | 2.7 / 2.7 | 2.6 / 2.6 |
+| line 20° across 180°, distance / `zonly` | 4,802 | 10.5 / 10.2 | 11.2 / 10.1 |
+| line with 2,000 vertices, distance / `zonly` | 6,440 | 18.0 / 17.7 | 19.4 / 17.8 |
+| Pacific transect, distance / `zonly` | 15,126 | 42.3 / 40.5 | 43.8 / 40.8 |
+| peak RSS, MB | | 655 | 649 |
+
+Runs vary by about 10 %.
+
+### K5. Existing scripts, and what was not run
+
+* `verify_polyhandler_endpoint.py` (T1, T4), `verify_polygon_meridian.py`
+  (T1–T7): all OK.
+* `verify_api_vs_netcdf.py --total-points 1000`: every point matches the
+  source NetCDF.
+* `prototype_sparse_line_read.py`, `investigate_line_path_caps.py`,
+  `benchmark_long_polyline.py`, `profile_sparse_polyline.py`: run without
+  errors. The last one needed an import changed after the refactoring.
+
+Not run: VM or production requests, multi-worker load, import into APIverse.
+
+---
+
+## Phase L — v0.5.8 Round 3: sampling lattice, stricter verification (2026-12-29, UNRELEASED)
+
+Same machine, environment and store as Phase K. Causes and fixes are in the
+spec, "Round 3".
+
+### L1. Unit and endpoint tests
+
+```bash
+uv run --group dev pytest tests/
+uv run --no-sync --with polars==1.26.0 pytest tests/   # Polars of the VMs
+```
+
+1,460 passed with both; the two known FastAPI warnings. All 1,282 tests of
+Round 2 are kept; one of them, forward/reverse, was corrected.
+
+| New tests | Round 3 | on Round 2 code |
+|---|---|---|
+| `test_sampling_lattice.py` | 139 passed | 29 failed, 110 passed |
+| `test_point_truncate.py` | 16 passed | 14 failed, 2 passed |
+| `test_verify_geometry_script.py` | 22 passed | not applicable: `judge` is new |
+| forward/reverse, seven edges | 7 passed | 7 passed: only the test was wrong |
+
+The lattice oracle uses integer indices and exact rationals. It compares
+longitude, latitude, z and order for four spellings, at `sample` 1/5/9, on
+rectangles, concave shapes and holes, near 121°, -61°, 0°, 180° and 270°, with
+edges on grid lines, on centres, a quarter cell off, and 1e-9° to either side.
+On Round 2 code only edges exactly a quarter cell past a centre failed.
+
+### L2. Comparison with v0.5.7 on the real store
+
+```bash
+mkdir -p /tmp/gebco_v057 && git archive de5abd5 | tar -x -C /tmp/gebco_v057
+uv run python dev2026/scripts/verify_geometry_v058.py --baseline /tmp/gebco_v057
+```
+
+About a minute. **CORRECTNESS: PASS.**
+
+*Correction (Phase M): at this point the script wrapped `lon360` longitudes
+itself, so its 200 `lon360` lines did not show the new endpoint's answers.*
+
+* `same`: 1,434 requests, 2,916,163 rows: the 1,186 of Phase K, 48
+  overlapping MultiPolygons / FeatureCollections and 200 single truncated
+  points. All identical but for the accepted changes: 14 slanted polygons (17
+  cells, all right) and 8 lines (one distance step each).
+* Every polygon elevation, 393 polygons and 48 collections, was read again
+  from the store by index: no difference, no repeated cell.
+* `alias`: 240 of 240 identical. Largest distance error 8.8e-12 km.
+* `lattice`: 360 rectangles against the integer oracle:
+
+| Edges | cases | v0.5.7 right, signed / 0–360 | v0.5.8 right | signed answers changed |
+|---|---|---|---|---|
+| ordinary | 44 | 44 / 44 | 44 / 44 | 0 |
+| a quarter cell past a centre | 111 | 51 / 60 | 111 / 111 | 60 |
+| through cell centres | 115 | 75 / 71 | 115 / 115 | 40 |
+| at or across 180° | 90 | 70 / 0 | 90 / 90 | 20 |
+
+These edges were chosen to be critical; the shares say nothing about ordinary
+use. With `--repo-root` set to the Round 2 code the script reports FAIL
+(lattice and truncated points).
+
+### L3. Speed and memory
+
+Medians in ms. Printed by the script for information; no limit is applied.
+v0.5.7 and Round 3 come from one run, Round 2 from another.
+
+| Case | v0.5.7 | Round 2 | Round 3 |
+|---|---|---|---|
+| polygon 0.05°x0.05° | 2.9 | 3.3 | 3.1 |
+| polygon 1°x1°, `sample=1` | 10.6 | 11.4 | 11.4 |
+| ribbon 60°x0.02°, `sample=1` | 13.9 | 15.3 | 15.3 |
+| polygon with 2,000 vertices | 26.9 | 27.5 | 27.1 |
+| polygon 20°x5° across 180° (5.76 M rows) | 713 | 752 | 715 |
+| line 20° across 180°, distance / `zonly` | 10.5 / 10.1 | 11.3 / 10.6 | 11.0 / 10.0 |
+| line with 2,000 vertices, distance / `zonly` | 17.9 / 17.2 | 18.7 / 17.4 | 18.5 / 17.2 |
+| Pacific transect, distance / `zonly` | 40.9 / 39.6 | 42.0 / 40.2 | 43.1 / 39.7 |
+| peak RSS, MB | 644 | 651 | 650 |
+
+### L4. Other scripts, and what was not run
+
+`verify_polyhandler_endpoint.py`, `verify_polygon_meridian.py`: all OK.
+`verify_api_vs_netcdf.py --total-points 1000`: every point matches. Not run:
+VM or production requests, multi-worker load, import into APIverse.
+
+---
+
+## Phase M — v0.5.8 Round 3.1: 0–360 input through the endpoint (2026-12-29, UNRELEASED)
+
+Same machine and store as Phase K. No production code changed since Phase L,
+so its benchmark stands. The baseline is a fresh `git archive` of `de5abd5`.
+
+### M1. Tests
+
+```bash
+uv run --group dev pytest tests/
+uv run --no-sync --with polars==1.26.0 pytest tests/
+```
+
+1,494 passed and 2 xfailed, with both Polars versions; the two known FastAPI
+warnings. The 1,460 tests of Phase L are kept. New:
+
+* `test_verify_geometry_script.py`, 18 tests: 11 `lon360` lines through
+  `/gebco` and through the script, longitudes handed on as written, and
+  negative tests of the new judges. With the Round 3 script, all 11 lines
+  and the hand-over test fail.
+* `test_sampling_lattice.py`: the five-decimal polygon of M3, 15 tests of the
+  steep seam edge with 12 to 3 decimals, and 2 `xfail` with 13 decimals
+  (known limit, accepted; spec, Round 3.1, P2).
+
+### M2. Comparison with v0.5.7 on the real store
+
+```bash
+mkdir -p /tmp/gebco_v057 && git archive de5abd5 | tar -x -C /tmp/gebco_v057
+uv run python dev2026/scripts/verify_geometry_v058.py --baseline /tmp/gebco_v057
+```
+
+About a minute. **CORRECTNESS: PASS.**
+
+* `same`, signed longitudes only: 1,434 requests, 2,916,166 rows. As in Phase
+  L, 14 polygons (17 cells, all right) and 8 distances are accepted changes;
+  the rest is identical.
+* `unsigned`: the 200 `lon360` lines, sent to each revision's `/gebco` as
+  0–360 and as signed:
+
+| | lines |
+|---|---|
+| new: 0–360 differs from signed (cells, position, z, distance, order, length) | 0 |
+| old: 0–360 differs from signed | 11 |
+| 0–360, new against old: different cells / different z | 11 / 10 |
+| 0–360, new against old, by cause: same | 181 |
+| ... distance across a seam only (R2) | 8 |
+| ... a sampled position exactly on a grid line (R1) | 5 |
+| ... a vertex exactly on a grid line (R1) | 4 |
+| ... an edge of exactly 45° (R1) | 2 |
+| ... unexplained | 0 |
+
+  *Correction (Phase N): by cause it is 3 sampled positions and 6 vertices.*
+
+  Example, `lon=359.8,0.9&lat=32.1,31.0&mode=lon360`: v0.5.7 267 rows, first z
+  856; v0.5.8 266 rows, 858; signed, both versions: 266 rows, 858.
+* `parity`, `/gebco` through `TestClient` against the functions the script
+  calls, exactly equal in all: 578 signed lines; the 200 lines as 0–360 with
+  `lon360` alone and with `zonly`, `truncate` and `row`; the same as inline
+  arrays and as GeoJSON in both spellings; 66 polygons; 200 single points.
+* `alias` 240 of 240, `lattice` 360 of 360, `distance` as in Phase L.
+
+### M3. Special polygons (real store)
+
+| Polygon | `sample` | result |
+|---|---|---|
+| south edge (179.95, 9.00625) to (-179.95, 9), north 9.2 | 1 / 5 / 9 | v0.5.7 1136 / 59 / 23 cells, v0.5.8 1136 / 56 / 21 |
+| steep seam edge, 13 decimals, signed and 0–360 | 5 | 96 and 96 cells, 68 in common (known limit) |
+| the same | 9 | 18 and 18 cells, 14 in common (known limit) |
+| the same with 12, 11, 9, 6, 3 decimals | 1, 5, 9 | equal |
+
+### M4. Other checks, and what was not run
+
+`verify_polygon_meridian.py`, `verify_polyhandler_endpoint.py`, `uv lock
+--check` for both projects and `git diff --check`: OK. Not run: new
+benchmarks, API against NetCDF (Phase L), VM or production requests,
+multi-worker load, import into APIverse.
+
+---
+
+## Phase N — v0.5.8 release candidate: stricter classifier (2026-12-29, UNRELEASED)
+
+Codex found that `judge_unsigned` could accept corrupt answers as a known
+change. Verification tool, tests, documents and the package version (0.5.8)
+changed; production code did not, so the benchmarks of Phase L stand.
+
+### N1. Mutations
+
+Of the 19 lines whose 0–360 answers differ, the 15 with up to 600 rows: every
+interior row of the old answer (real store, 4,267 rows) was corrupted, one at a
+time. Accepted by the judge:
+
+| Mutation | Round 3.1 | now |
+|---|---|---|
+| row dropped | 3,216 | 0 |
+| row repeated | 553 | 0 |
+| distance + 99 km | 4,267 | 0 |
+| z + 99 m, same cell | 566 | 0 |
+| latitude + 1e-6° | 2,389 | 0 |
+| distance + 1e-6 km | 4,267 | 4, on the seam step of R2 lines |
+| dropped, distances recomputed | 3,216 | 1, at 45° |
+| next row of cells | 1,590 | 146, on a grid line and with the same z: right |
+
+The rest is explained in the spec, "Final review". The mutations are
+also in `tests/test_verify_geometry_script.py`, on synthetic elevations; 9 of
+its 53 tests fail with the Round 3.1 script.
+
+### N2. Results
+
+* `pytest`: 1,507 passed, 2 xfailed (the accepted limit of Phase M), 2 known
+  warnings; the same with Polars 1.41.2 and 1.26.0.
+* `verify_geometry_v058.py`, commands as in Phase M: **CORRECTNESS: PASS**, 1,434
+  signed requests, 2,916,166 rows. `unsigned`: new 0–360 equals signed in 200 of
+  200; against v0.5.7, 181 are the same and 19 have a known cause: 8 a distance
+  across a seam, 6 a vertex on a grid line, 3 a sampled position on a grid
+  line, 2 an edge of exactly 45°. `parity` 2,244 of 2,244, `alias` 240 of 240,
+  `lattice` 360 of 360.
+* `verify_polygon_meridian.py`, `verify_polyhandler_endpoint.py`, `uv lock
+  --check` for both projects, `git diff --check`: OK.
+* Not run: new benchmarks, API against NetCDF, VM or production requests,
+  multi-worker load, import into APIverse.

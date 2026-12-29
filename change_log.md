@@ -499,3 +499,103 @@
        Large benchmarks and NetCDF/Zarr re-verification were deliberately
        out of scope: the runtime tree is byte-identical to the production
        branch already validated in `dev2026/TESTING.md`.
+
+#### ver 0.5.8 Geometry correctness at 0°/180°, polygon holes, inline input checks — UNRELEASED
+
+    -- STATUS: UNRELEASED. Branch `fix/v058-geometry-correctness` from
+       `de5abd5`; not merged, tagged or deployed. Package version 0.5.8;
+       the OpenAPI version stays 1.1.0. Spec and owner decisions D1–D5:
+       `specs/v0.5.8_geometry_correctness_plan.md`. Verification:
+       `dev2026/TESTING.md` Phases J to N.
+
+    -- CORRECTNESS FIXES
+       Lines
+       * L1: a vertex on 0° / ±180° counted as a crossing, so 0 -> +0.05 went
+         around the world. A crossing now needs strictly opposite sides.
+       * L2: the crossing point was computed from the wrong edge when later
+         vertices existed. It now depends on the crossing edge only.
+       * L3: GeoJSON lines and points accept signed and 0-360 longitudes.
+       * A crossing next to a vertex repeated rows in `zonly` and returned
+         HTTP 500 with distances. An edge from -180 to 180 returned a NaN
+         error.
+       * R2: `distance` across 0° / 180° was up to 0.35 km off per crossing,
+         and the errors added up. It is now the WGS84 length between the
+         rows returned.
+       Polygons
+       * P1: 179.95..180.05 selected the complement of the request. So did a
+         polygon merely touching +180, and -180..0 read 0..180.
+       * P2: concave polygons crossing 180° lost pieces.
+       * P3: holes are excluded at any longitude, also when they cross 180°.
+       * A slanted edge crossing 180° was displaced by up to 0.01 cell,
+         which could add or drop a cell next to it.
+       * -180..180 is a global band (was HTTP 500).
+       Both
+       * R1: signed and 0-360 spellings of a position select the same cells,
+         also along a line. Documented exceptions: edges of exactly 180°,
+         the ±180 column, and longitudes with more than 12 decimals where a
+         tie is decided (see the spec, round 3.1).
+       * R3: an edge of exactly 180° goes the same way in a line and in a
+         polygon.
+       * Sampling (round 3): with `sample` > 1 a polygon edge exactly a
+         quarter cell past a cell centre could start the lattice one cell
+         later, depending on the last bit of the coordinate, and so on the
+         spelling. All returned cells moved. The centre is now always
+         included.
+       Input
+       * G2: malformed inline input returns HTTP 400 with a stable message
+         that names the member; it used to be a 500 or library text.
+       * A FeatureCollection mixing lines and polygons returned HTTP 500; it
+         now returns one table, with `lineid`.
+
+    -- BEHAVIOUR CHANGES
+       * Now 400, used to be 200: self-intersecting polygons, holes outside
+         the polygon or overlapping, rings around a pole without explicit
+         pole edges, Features without `"type": "Feature"`, MultiPolygons with
+         empty coordinates.
+       * Only `InvalidInput` maps to 400. Other `ValueError`s are now 500.
+       * 180 -> 360 passes 90° W, 180 -> 0 passes 90° E: as written.
+       * Cell centres exactly on a polygon edge are always excluded; float
+         noise used to decide.
+       * R4: the 413 text no longer suggests a larger `sample`.
+       * OpenAPI texts reorganised; 400 and 413 are documented. Path,
+         operationId, parameters and API version are unchanged.
+
+    -- COMPATIBILITY
+       * Signed `lon`/`lat` queries keep their v0.5.7 cells, also on grid
+         lines (D5), and single points keep their `truncate` rounding.
+       * The distance of a single point is written `0.0` in JSON, not `0`, as
+         the first row of a line always was.
+       * `lon360` input between 180 and 360 now gives the signed answer. It
+         differs from v0.5.7 where a position is exactly on a grid line
+         (every 1/240°): 34.5 % of the 0.1° multiples there move to the
+         neighbouring, equally near cell. Lines may differ at a vertex, at a
+         sampled position in between, or, at exactly 45°, in all rows. In
+         200 test lines, half of them random, 11 changed.
+       * +180 selects the last grid column, -180 the first (unchanged, D4).
+       * Unchanged: the grid, `sample`, all caps, sparse chunk reads, polygon
+         batching, remote `jsonsrc` off by default and its fixed errors. DNS
+         rebinding remains an accepted risk (gotcha 14).
+
+    -- USERS SHOULD REFETCH (the GEBCO_2026 source data have not changed;
+       this is a correction of geometry and sampling in the API)
+       * lines with a vertex on 0° or ±180°, or crossing either with three or
+         more vertices;
+       * pairwise and accumulated `distance` of lines crossing 0° or 180°;
+       * polygons that touch or cross 180°;
+       * polygons that have holes, or are concave and were cut at 180°;
+       * points and lines sent with `mode=lon360` and longitudes between 180
+         and 360, if positions lie exactly on a grid-cell boundary (every
+         1/240°, including common coordinates such as multiples of 0.05°) or
+         an edge runs at exactly 45°;
+       * polygons with an edge exactly on cell centres;
+       * polygons with `sample` > 1 whose west or south limit is exactly a
+         quarter cell past a cell centre. Given directly this takes six
+         decimals (e.g. 0.003125), but where a slanted edge crosses 180° the
+         limit is computed, and inputs with five decimals can reach it.
+       Most other queries need no action. GeoJSON points and lines above 180
+       returned an error before, so there is nothing to fetch again.
+
+    -- INTERNAL: polygons are no longer split at 180°. `zprofile` uses
+       `plan_line_cells` for every mode; its own copy of the walk is gone.
+       New: `src/lonmath.py`, `src/lonframe.py`, `src/geojson_input.py`,
+       `src/api_docs.py`, `dev2026/scripts/verify_geometry_v058.py`.

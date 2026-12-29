@@ -15,6 +15,16 @@ from typing import Optional
 import numpy as np
 
 
+class InvalidInput(ValueError):
+    """The caller's input is malformed (HTTP 400).
+
+    The message is written by us and is safe to return to the client. The
+    endpoint maps only this class to 400, so a ``ValueError`` escaping from
+    numpy / shapely / our own code stays visible as a server error instead of
+    being reported as the caller's fault.
+    """
+
+
 def validate_lonlat(
     loni: np.ndarray,
     lati: np.ndarray,
@@ -47,16 +57,16 @@ def validate_lonlat(
 def numarr_query_validator(qry: str) -> np.ndarray:
     """Parse a comma-separated numeric query value into a float64 array.
 
-    v0.5.3 H8 — raises `ValueError` on parse failure instead of returning
-    the legacy `"Format Error"` string sentinel. The outer handler already
-    catches `ValueError` and returns 400.
+    v0.5.3 H8 — raises `InvalidInput` (a `ValueError`) on parse failure instead of returning
+    the legacy `"Format Error"` string sentinel. The outer handler
+    maps it to HTTP 400.
     """
     if "," in qry:
         try:
             return np.array([float(x.strip()) for x in qry.split(",")], dtype=np.float64)
         except ValueError as exc:
-            raise ValueError(f"could not parse comma-separated numbers: {exc}") from exc
+            raise InvalidInput(f"could not parse comma-separated numbers: {exc}") from exc
     try:
         return np.array([float(qry.strip())], dtype=np.float64)
     except ValueError as exc:
-        raise ValueError(f"could not parse number: {exc}") from exc
+        raise InvalidInput(f"could not parse number: {exc}") from exc

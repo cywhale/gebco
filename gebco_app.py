@@ -53,11 +53,13 @@ from multiprocessing.pool import Pool
 _APP_ROOT = Path(__file__).resolve().parent
 
 import src.config as config
+from src import api_docs
 from src import logger as gebco_logger
-from src.jsonsrc import JsonSrcError, load_jsonsrc
+from src.geojson_input import is_geojson, parse_lonlat_arrays
+from src.jsonsrc import JsonSrcError, RemoteJsonSrcError, is_inline_json, load_jsonsrc
 from src.modes import parse_modes
 from src.polyhandler import polyhandler
-from src.validation import numarr_query_validator, validate_lonlat
+from src.validation import InvalidInput, numarr_query_validator, validate_lonlat
 from src.zprofile import BboxTooLarge, zprofile
 
 # v0.5.3 H10 — dask multiprocessing pool is opt-in via env knob; default
@@ -72,9 +74,7 @@ def generate_custom_openapi():
     openapi_schema = get_openapi(
         title=config.api_title,
         version=config.api_version,
-        description="Z-profile (and distances) between longitude/latitude points with 15-arcsec resolutions.\n"
-        + "Data source attribution: "
-        + config.api_dataset_attribution,
+        description=api_docs.API_DESCRIPTION,
         routes=app.routes,
     )
     if config.api_servers:
@@ -131,38 +131,6 @@ async def custom_swagger_ui_html():
     )
 
 
-def geojson_validator(json_obj):
-    return ("type" in json_obj) and (
-        (json_obj["type"] == "FeatureCollection" and "features" in json_obj)
-        or (
-            json_obj["type"] == "Feature"
-            and "geometry" in json_obj
-            and json_obj["geometry"]["type"]
-            in [
-                "Point",
-                "LineString",
-                "Polygon",
-                "MultiPoint",
-                "MultiLineString",
-                "MultiPolygon",
-                "GeometryCollection",
-            ]
-        )
-        or (
-            json_obj["type"]
-            in [
-                "Point",
-                "LineString",
-                "Polygon",
-                "MultiPoint",
-                "MultiLineString",
-                "MultiPolygon",
-                "GeometryCollection",
-            ]
-        )
-    )
-
-
 def _error_response(status_code: int, message: str, *, request: Request,
                     t0: float, modes: frozenset, polyMode: bool,
                     npoints: Optional[int], error_kind: Optional[str] = None,
@@ -200,35 +168,21 @@ def _error_response(status_code: int, message: str, *, request: Request,
 @app.get(
     "/gebco",
     tags=["Bathymetry"],
-    summary=f"Get GEBCO bathymetry ({config.api_dataset_label})",
+    summary=api_docs.SUMMARY,
+    description=api_docs.DESCRIPTION,
+    responses=api_docs.RESPONSES,
 )
 def gebco(
     request: Request,
     lon: Optional[str] = Query(
-        None,
-        description="comma-separated longitude values. One of lon/lat and jsonsrc should be specified as longitude/latitude input.",
-        example="122.36,122.47",
+        None, description=api_docs.PARAMETERS["lon"], example="122.36,122.47"
     ),
     lat: Optional[str] = Query(
-        None,
-        description="comma-separated latitude values. One of lon/lat and jsonsrc should be specified as longitude/latitude input.",
-        example="25.02,24.82",
+        None, description=api_docs.PARAMETERS["lat"], example="25.02,24.82"
     ),
-    mode: Optional[str] = Query(
-        None,
-        description="comma-separated modes: row, point, truncate (for longitude and latitude to 5 decimal places), lon360 (output longitude in [0, 360]; input may also be in [0, 360]). Optional can be none.\n"
-        + "Special mode for polygon: zonly (not output pair-wise distance), lineid (output lineid for MultiLineString).",
-    ),
-    sample: Optional[int] = Query(
-        5,
-        description="Re-sampling polygon every N points(default 5, only work for polygon, and always 1 for line and point)",
-    ),
-    jsonsrc: Optional[str] = Query(
-        None,
-        description="Optional. A valid URL for JSON source or a JSON string that contains longitude and latitude keys with values in array.\n"
-        + 'Example: {"longitude":[122.36,122.47,122.56,122.66],"latitude":[25.02,24.82,24.72,24.62]}.\n'
-        + 'New feature: GeoJSON to get terrain of polygon. Example: {"type": "Polygon", "coordinates": [[[121, 22.5], [121, 23.5], [122, 23.5], [122, 22.5], [121, 22.5]]]}. Feature collection is allowed.',
-    ),
+    mode: Optional[str] = Query(None, description=api_docs.PARAMETERS["mode"]),
+    sample: Optional[int] = Query(5, description=api_docs.PARAMETERS["sample"]),
+    jsonsrc: Optional[str] = Query(None, description=api_docs.PARAMETERS["jsonsrc"]),
 ):
     t0 = time.monotonic()
     polyMode = False
@@ -253,7 +207,7 @@ def gebco(
             # streamed size cap). Raises JsonSrcError (subclass of ValueError).
             json_obj = load_jsonsrc(jsonsrc)
 
-            polyMode = geojson_validator(json_obj)
+            polyMode = is_geojson(json_obj)
             if polyMode:
                 df1, _ = polyhandler(
                     json_obj, 0, mode if mode else "", 1, poly_sample, stats_out=line_stats
@@ -267,50 +221,36 @@ def gebco(
                 rows = df1.height
                 response = ORJSONResponse(content=out)
             else:
-                loni = np.asarray(json_obj["longitude"], dtype=np.float64)
-                lati = np.asarray(json_obj["latitude"], dtype=np.float64)
+                loni, lati = parse_lonlat_arrays(json_obj)
         else:
             if lon and lat:
-                # v0.5.3 H8: validators now raise ValueError instead of
-                # returning a "Format Error" string sentinel.
                 loni = numarr_query_validator(lon)
                 lati = numarr_query_validator(lat)
             else:
-                raise ValueError(
+                raise InvalidInput(
                     "Both 'lon' and 'lat' parameters must be provided, otherwise use 'jsonsrc' as input"
                 )
 
         if response is None:
-            # v0.5.3 H2 + H3: validate, then (for lon360) normalise.
-            if "lon360" in modes:
-                err = validate_lonlat(loni, lati, allow_lon360=True)
-                if err is None:
-                    # H3 — only normalise AFTER the original input has been
-                    # accepted against the [0, 360] window.
-                    loni = np.where(loni > 180.0, loni - 360.0, loni)
-            else:
-                err = validate_lonlat(loni, lati, allow_lon360=False)
+            # Range check only: zprofile wraps the longitudes itself, because
+            # an edge of exactly 180° needs them as written.
+            err = validate_lonlat(loni, lati, allow_lon360="lon360" in modes)
             if err is not None:
-                response = _error_response(
-                    status.HTTP_400_BAD_REQUEST, err,
-                    request=request, t0=t0, modes=modes,
-                    polyMode=polyMode, npoints=int(loni.size) if loni is not None else None,
-                )
+                raise InvalidInput(err)
+            # v0.5.4 H13 follow-up: ask zprofile for a polars DataFrame
+            # directly so the handler owns the row count without a JSON
+            # round-trip. Format the response from the DataFrame here.
+            # sample is always 1 for line/point queries.
+            mode_for_zp = mode or ""
+            if "dataframe" not in modes:
+                mode_for_zp = (mode_for_zp + ",dataframe") if mode_for_zp else "dataframe"
+            df = zprofile(loni, lati, mode_for_zp, 1, stats_out=line_stats)
+            rows = int(df.height)
+            if "row" in modes:
+                out = df.to_dicts()
             else:
-                # v0.5.4 H13 follow-up: ask zprofile for a polars DataFrame
-                # directly so the handler owns the row count without a JSON
-                # round-trip. Format the response from the DataFrame here.
-                # sample is always 1 for line/point queries.
-                mode_for_zp = mode or ""
-                if "dataframe" not in modes:
-                    mode_for_zp = (mode_for_zp + ",dataframe") if mode_for_zp else "dataframe"
-                df = zprofile(loni, lati, mode_for_zp, 1, stats_out=line_stats)
-                rows = int(df.height)
-                if "row" in modes:
-                    out = df.to_dicts()
-                else:
-                    out = {col: df[col].to_list() for col in df.columns}
-                response = ORJSONResponse(content=out)
+                out = {col: df[col].to_list() for col in df.columns}
+            response = ORJSONResponse(content=out)
     except JsonSrcError as exc:
         # v0.5.7 S1: return the loader's fixed public message, never
         # `str(exc)` of a wrapped DNS / socket / parser exception. The
@@ -328,7 +268,18 @@ def gebco(
             npoints=int(loni.size) if loni is not None else None,
             error_kind=exc.kind,
         )
-    except (ValueError, json.JSONDecodeError) as exc:
+    except InvalidInput as exc:
+        # v0.5.8 G2: only input errors we raised ourselves are the caller's
+        # fault. Any other ValueError is a bug here and must stay a 500.
+        if jsonsrc and not is_inline_json(jsonsrc):
+            # Describing what a remote host returned would reopen the v0.5.7
+            # oracle, so it looks like every other remote failure.
+            remote = RemoteJsonSrcError("invalid_structure", detail=str(exc))
+            return _error_response(
+                status.HTTP_400_BAD_REQUEST, remote.public_message,
+                request=request, t0=t0, modes=modes, polyMode=polyMode, npoints=None,
+                log_extra=remote.log_fields(),
+            )
         return _error_response(
             status.HTTP_400_BAD_REQUEST, str(exc),
             request=request, t0=t0, modes=modes, polyMode=polyMode,

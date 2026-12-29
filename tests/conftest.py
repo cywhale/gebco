@@ -97,3 +97,67 @@ def logger_lifecycle():
     gebco_logger.configure()
     yield gebco_logger
     gebco_logger.shutdown()
+
+
+@pytest.fixture
+def global_grid(monkeypatch):
+    """Full-size synthetic GEBCO grid (z from cell indices, see tests/oracle)
+    with production chunk metadata and a raw-Zarr stand-in."""
+    import xarray as xr
+    from xarray.core import indexing
+
+    import src.config as config
+    from tests.oracle import ARC, N_LAT, N_LON, FormulaArray
+
+    raw = FormulaArray()
+
+    class Backend(xr.backends.BackendArray):
+        shape, dtype = FormulaArray.shape, FormulaArray.dtype
+
+        def __getitem__(self, key):
+            return indexing.explicit_indexing_adapter(
+                key, self.shape, indexing.IndexingSupport.BASIC, self._read
+            )
+
+        def _read(self, key):
+            full = tuple(slice(k, k + 1) if isinstance(k, (int, np.integer)) else k for k in key)
+            data = raw[full]
+            squeeze = tuple(0 if isinstance(k, (int, np.integer)) else slice(None) for k in key)
+            return data[squeeze]
+
+    elevation = xr.Variable(
+        ("lat", "lon"), indexing.LazilyIndexedArray(Backend()),
+        encoding={"chunks": (675, 2700)},
+    )
+    ds = xr.Dataset(
+        {"elevation": elevation},
+        coords={
+            "lat": -90 + (np.arange(N_LAT) + 0.5) / ARC,
+            "lon": -180 + (np.arange(N_LON) + 0.5) / ARC,
+        },
+    )
+    for name, value in {
+        "ds": ds, "elev_zarr": raw, "arc": ARC, "basex": 180, "basey": 90,
+    }.items():
+        monkeypatch.setattr(config, name, value)
+    return raw
+
+
+@pytest.fixture
+def api():
+    """GET /gebco through the real ASGI app; server errors are raised."""
+    from fastapi.testclient import TestClient
+
+    import gebco_app
+
+    client = TestClient(gebco_app.app)  # no `with`: lifespan opens real data
+
+    def get(**params):
+        import json
+
+        for key, value in params.items():
+            if isinstance(value, (dict, list)):
+                params[key] = json.dumps(value)
+        return client.get("/gebco", params=params)
+
+    return get

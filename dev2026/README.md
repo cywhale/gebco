@@ -32,7 +32,8 @@ dev2026/
 │   ├── verify_polygon_meridian.py # polygon-MASK consistency + cross-meridian
 │   │                              #   line tests (full resolution, no sample=5;
 │   │                              #   polars-free, runnable in lean envs)
-│   └── verify_polyhandler_endpoint.py
+│   ├── verify_polyhandler_endpoint.py
+│   └── verify_geometry_v058.py
 │                                  # polygon ENDPOINT regression — calls the
 │                                  #   real src.polyhandler.polyhandler() with
 │                                  #   sample=5
@@ -242,6 +243,23 @@ T1 2304 rows P95=155 m / T4 1152 rows P95=195 m.
 > meaningful consistency signal.
 >
 > **Shapely 2 in production code.** `src/polyhandler.py` now uses native
+
+### 7b. Geometry and compatibility against an older revision
+
+`scripts/verify_geometry_v058.py` runs the same requests through two code
+revisions on the same store: unchanged signed results, 0–360 longitudes
+through the real `/gebco` endpoint, the polygon sampling lattice and
+distances. Where 0–360 answers differ from the old revision, both are first
+checked on their own (rows, cells, z from the store, distances); the difference
+is then counted by cause, and one without a known cause fails. Speed and memory are printed but do not affect the result.
+`--repo-root` selects the revision under test. The judges are tested by
+`tests/test_verify_geometry_script.py`. The script uses the **root**
+environment and is run from the repository root:
+
+```bash
+mkdir -p /tmp/gebco_v057 && git archive de5abd5 | tar -x -C /tmp/gebco_v057
+uv run python dev2026/scripts/verify_geometry_v058.py --baseline /tmp/gebco_v057
+```
 
 ### 8. Live public A/B (api.odb vs ecodata)
 
