@@ -33,10 +33,10 @@ dev2026/
 │   │                              #   line tests (full resolution, no sample=5;
 │   │                              #   polars-free, runnable in lean envs)
 │   ├── verify_polyhandler_endpoint.py
-│   └── verify_geometry_v058.py
-│                                  # polygon ENDPOINT regression — calls the
-│                                  #   real src.polyhandler.polyhandler() with
-│                                  #   sample=5
+│   │                              # polygon ENDPOINT regression — calls the
+│   │                              #   real src.polyhandler.polyhandler() with
+│   │                              #   sample=5
+│   └── verify_geometry_v058.py    # geometry against an older revision (7b)
 └── tests/
     └── test_zarr.py               # pytest sanity checks (skip if no Zarr yet)
 ```
@@ -243,6 +243,9 @@ T1 2304 rows P95=155 m / T4 1152 rows P95=195 m.
 > meaningful consistency signal.
 >
 > **Shapely 2 in production code.** `src/polyhandler.py` now uses native
+> Shapely 2 APIs, so polygon endpoint regression in (b) no longer depends on
+> a `pygeos` shim. Keep production dependencies aligned with that design:
+> `pygeos` should stay out of the runtime env.
 
 ### 7b. Geometry and compatibility against an older revision
 
@@ -276,9 +279,6 @@ endpoint A/B smoke** between `api.odb.ntu.edu.tw` and
 `ecodata.odb.ntu.edu.tw`. It keeps payloads intentionally small and
 focuses on the cases that exercise H2 / H3 / H9 / W2-B / v0.5.5 line
 sparse-read behaviour most directly.
-> Shapely 2 APIs, so polygon endpoint regression in (b) no longer depends on
-> a `pygeos` shim. Keep production dependencies aligned with that design:
-> `pygeos` should stay out of the runtime env.
 
 ## What stays out of scope (intentionally)
 
@@ -298,23 +298,202 @@ sparse-read behaviour most directly.
 
 ## Production deployment notes
 
-The production deployment path is now:
+The production source is **`main` after the merge**, deployed to VM37 first,
+verified, then to VM34. `../AGENTS.md` -> "Current deploy reality" records what
+is deployed; `TESTING.md` Phase O is a complete example.
+
+### Deployment steps
+
+On each VM, in the checkout `~/python/gebco`:
+
+1. **Prepare.** `git fetch origin`; note the present commit (`git rev-parse
+   HEAD`) as the rollback reference; confirm the target commit was reviewed.
+2. **Dependencies.** Compare the running with the target revision:
+
+   ```bash
+   git diff HEAD <target> -- pyproject.toml uv.lock
+   ```
+
+   They are unchanged only if nothing but the version of `gebco-api` itself
+   differs. **Do not run `uv sync` in the checkout yet**: it still holds the
+   old `uv.lock`, and its `.venv` is the one production is running on.
+3. **Try it beside production.** Export the target with `git archive` to a
+   temporary directory and run it there on `127.0.0.1:18013`, with the VM's
+   settings and the production Zarr store:
+
+   | Dependencies | Environment for the trial |
+   |---|---|
+   | unchanged | the existing `.venv` of the checkout; do not run `uv sync` |
+   | changed | a new `.venv` **inside the temporary directory**, built from the target's own `uv.lock`: "Build the environment", block A |
+
+   Check it, then stop only this process and remove only this directory.
+4. **Switch.** Touch only the PM2 application `gebco`; others run under the same
+   PM2. Do not run `pm2 update` or `pm2 save`.
+
+   * Dependencies unchanged: bring `main` to the target with `git merge
+     --ff-only <target>`, then restart `gebco`.
+   * Dependencies changed: plan an interruption. In this order: stop `gebco`;
+     `git merge --ff-only <target>`; rebuild the `.venv` of the checkout
+     ("Build the environment", block B); start `gebco`. If the build fails, do
+     not start it: roll back.
+
+   v0.5.8 changed no dependency, so the steps for changed dependencies have
+   **not been exercised yet**.
+5. **Verify** the commit (`git rev-parse HEAD`), the running process (cwd
+   `~/python/gebco`, executable `./.venv/bin/gunicorn`) and the answers, first
+   on `https://127.0.0.1:8013`, then through NGINX. Note the time at which the
+   new version was confirmed.
+6. **Purge old responses** if answers changed; see below. Verify again.
+
+To roll back, check out the commit noted in step 1 and restart `gebco`. If
+dependencies differ, use the order of step 4 instead: stop, check out, block B
+with that commit as `TARGET`, start. Then verify, and purge again.
+
+### Purge old GEBCO responses
+
+NGINX keeps answers for 10 days in a directory shared with other APIs.
+`../scripts/purge_gebco_cache.py` removes only those of the GEBCO endpoints
+(`/gebco`, `/gebco/`, `/gebco/swagger`, `/gebco/openapi.json`, with any query)
+on this VM's host, written before `--before`: the time noted in step 5, **per
+VM**, always with its offset. If in doubt take a later time; a new answer that
+is removed is only fetched again. Start with a dry run, the default:
 
 ```bash
-cd ..
-"$HOME/.local/bin/uv" sync --frozen --python 3.11
-UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
+cd ~/python/gebco &&
+sudo -u nginx /usr/bin/python3 -I -B - \
+  --target vm37 \
+  --before '<time>' \
+  < scripts/purge_gebco_cache.py
+```
+
+The script comes through standard input, because the user `nginx`, who owns the
+cache, usually cannot read the checkout. Do not loosen permissions for this.
+sudo asks for the password in the terminal; a person types it.
+
+**Judge a run by the statistics it prints, not by the exit status alone.**
+Without them, from `Target:` to `Errors:`, nothing was scanned. `Unreadable or
+unrecognised` should be 0. Then remove:
+
+```bash
+cd ~/python/gebco &&
+sudo -u nginx /usr/bin/python3 -I -B - \
+  --target vm37 \
+  --before '<time>' \
+  --apply --confirm-host api.odb.ntu.edu.tw \
+  < scripts/purge_gebco_cache.py
+```
+
+On VM34 use `--target vm34` and `--confirm-host ecodata.odb.ntu.edu.tw`.
+
+If the deployed checkout does not contain the script yet, run it from a
+reviewed commit without moving the checkout. In Bash:
+
+```bash
+REV='<full SHA of the reviewed commit>'
+
+gebco_purge() (
+  set -o pipefail
+  cd "$HOME/python/gebco" &&
+  [ -n "$REV" ] && [ "$(git rev-parse --verify "$REV^{commit}")" = "$REV" ] &&
+  git cat-file -e "$REV:scripts/purge_gebco_cache.py" &&
+  git show "$REV:scripts/purge_gebco_cache.py" |
+    sudo -u nginx /usr/bin/python3 -I -B - "$@"
+)
+```
+
+```bash
+git -C "$HOME/python/gebco" fetch origin main
+```
+
+```bash
+gebco_purge --target vm34 --before '<time>'
+```
+
+Only after the statistics of this dry run were checked, in the same shell:
+
+```bash
+gebco_purge --target vm34 --before '<time>' --apply --confirm-host ecodata.odb.ntu.edu.tw
+```
+
+* `git fetch` updates `origin/main` only; the deployed files do not change.
+* Use the full SHA of a commit that was reviewed and contains the script, not
+  `origin/main`, a branch or a short SHA: these are refused or can move. `REV`
+  stays the same for the dry run and for `--apply`, so both run the same code.
+* If the commit or the script is missing, the function returns a non-zero
+  status before it calls sudo, and prints no statistics. A plain `git show ... | sudo ... python3 -` would not:
+  Python gets an empty program, does nothing and reports success.
+
+To verify, repeat the dry run, which should find 0 candidates, and compare the
+content of a few answers through NGINX. A `HIT` alone proves nothing.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | the whole cache was scanned |
+| 1 | a file system error: incomplete, old answers may remain |
+| 2 | wrong arguments, or `--apply` on the wrong machine |
+| 3 | finished, but files were kept that had changed or were not recognised |
+
+Limits:
+
+* It relies on `levels=1:2`, the key `$http_host$request_uri` and cache format
+  version 5 (NGINX 1.11.10 and later, 64-bit). With another format it keeps
+  the files and reports status 3. With another key it finds no candidates: a
+  first dry run that finds nothing after a busy day is suspicious.
+* Between the last check of a file and its removal NGINX may replace it. Then
+  a new answer is lost and fetched again; other APIs are not affected.
+* The key holds the address as the client wrote it, but NGINX normalises it
+  before it chooses the API: `/gebco/../argo` is an answer of another API.
+  Every path not written exactly like an endpoint, and every other port, is
+  therefore kept. An old GEBCO answer under such an address (`//gebco`,
+  `/%67ebco`) stays, but only requests written the same way get it.
+* A new endpoint must be added to `PATHS` in the script; a test compares them
+  with the routes of the API.
+* With `proxy_cache_revalidate on`, NGINX renews the time of an old answer. If
+  that is ever enabled, a cutoff by time is not enough.
+
+### Build the environment
+
+Needed only if dependencies changed. `uv sync` and
+`install_polars_variant.sh` both work on the `.venv` of the **current
+directory**, so there is one block for each place. Each runs in a subshell and
+stops at the first error.
+
+**A. For the trial**, in the temporary directory of step 3. Production is not
+touched:
+
+```bash
+STAGE='<temporary directory with the exported target>'
+(
+  set -eu
+  cd "${STAGE:?is empty}"
+  [ "$(pwd -P)" != "$(cd "$HOME/python/gebco" && pwd -P)" ] || { echo "STAGE is the production checkout" >&2; exit 1; }
+  [ -f pyproject.toml ] && [ -f uv.lock ] || { echo "no exported target in STAGE" >&2; exit 1; }
+  unset UV_PROJECT_ENVIRONMENT TARGET_PYTHON
+  "$HOME/.local/bin/uv" sync --frozen --python 3.11
+  UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
+)
+```
+
+**B. For the switch**, in the production checkout. Only with `gebco` stopped and
+the checkout already at the target:
+
+```bash
+TARGET='<full SHA of the target>'
+(
+  set -eu
+  cd "$HOME/python/gebco"
+  [ "$(git rev-parse HEAD)" = "${TARGET:?is empty}" ] || { echo "the checkout is not at TARGET" >&2; exit 1; }
+  unset UV_PROJECT_ENVIRONMENT TARGET_PYTHON
+  "$HOME/.local/bin/uv" sync --frozen --python 3.11
+  UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
+)
 ```
 
 > **Non-interactive SSH may not find `uv`.** `uv` lives in `~/.local/bin`,
-> which a non-interactive `ssh host '<command>'` PATH often omits, so the
-> commands above fail with `uv: command not found` even though they work in
-> an interactive login shell. Call it by absolute path, or export it once:
->
-> ```bash
-> "$HOME/.local/bin/uv" sync --frozen --python 3.11
-> UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
-> ```
+> which a non-interactive `ssh host '<command>'` PATH often omits; the command
+> then fails with `uv: command not found` even though it works in an
+> interactive login shell. The blocks therefore call it by its absolute path
+> and pass it on as `UV_BIN`.
 
 Why the second step exists:
 
@@ -326,13 +505,14 @@ Why the second step exists:
 
 So the supported deployment pattern is:
 
-1. Build the base root `.venv` with `uv sync`.
-2. Run `./scripts/install_polars_variant.sh auto`.
+1. Build the base `.venv` with `uv sync`, in the right directory (A or B).
+2. Run `./scripts/install_polars_variant.sh auto` in the same directory.
 3. Let that helper choose:
    * `polars==1.26.0` on modern CPUs
    * `polars-lts-cpu==1.26.0` on older CPUs
 
-You can override the selection explicitly if needed:
+You can override the selection explicitly if needed. This also changes the
+`.venv` of the current directory:
 
 ```bash
 POLARS_PACKAGE=polars ./scripts/install_polars_variant.sh
@@ -418,12 +598,11 @@ For the current production runtime, expect:
 
 * `exec cwd` under `~/python/gebco`
 * `script args` containing `./.venv/bin/gunicorn`
-* `branch = gebco_2026_perf_v054`
+* `branch = main`
 
-> **Do not trust the `revision` field.** On VM34 `pm2 describe` still reports
-> `ad4179c` while the repo, the running process and the API all agree on
-> `865a794` (audited `2026-12-24`). Verify the revision from repo `HEAD` plus
-> the process cwd/executable plus API behaviour instead. VM34 also runs PM2
+> **Do not trust the `revision` field.** At the `2026-12-24` audit of VM34 it
+> still showed `ad4179c` while `865a794` was running. Verify the revision from repo
+> `HEAD` plus the process cwd/executable plus API behaviour instead. VM34 also runs PM2
 > daemon `6.0.14` against CLI `5.3.0` and may print a "process list
 > unsynchronized" warning; do **not** run `pm2 update` or `pm2 save` to clear
 > it on a live VM. `AGENTS.md` -> "Current deploy reality" is the authority
