@@ -323,38 +323,43 @@ On each VM, in the checkout `~/python/gebco`:
 
    | Dependencies | Environment for the trial |
    |---|---|
-   | unchanged | the existing root `.venv` |
-   | changed | a new `.venv` **inside the temporary directory**, built from the target's own `uv.lock` ("Build the environment" below) |
+   | unchanged | the existing `.venv` of the checkout; do not run `uv sync` |
+   | changed | a new `.venv` **inside the temporary directory**, built from the target's own `uv.lock`: "Build the environment", block A |
 
    Check it, then stop only this process and remove only this directory.
-4. **Switch.** Bring `main` to the target with `git merge --ff-only <target>`,
-   and restart only the PM2 application `gebco`. Other applications run under
-   the same PM2. Do not run `pm2 update` or `pm2 save`.
+4. **Switch.** Touch only the PM2 application `gebco`; others run under the same
+   PM2. Do not run `pm2 update` or `pm2 save`.
 
-   If dependencies changed, the root `.venv` must be rebuilt after the merge
-   and before the start. Plan an interruption: stop `gebco`, build the
-   environment in the checkout, start `gebco`. (v0.5.8 did not need this, so
-   these steps have not been exercised yet.)
+   * Dependencies unchanged: bring `main` to the target with `git merge
+     --ff-only <target>`, then restart `gebco`.
+   * Dependencies changed: plan an interruption. In this order: stop `gebco`;
+     `git merge --ff-only <target>`; rebuild the `.venv` of the checkout
+     ("Build the environment", block B); start `gebco`. If the build fails, do
+     not start it: roll back.
+
+   v0.5.8 changed no dependency, so the steps for changed dependencies have
+   **not been exercised yet**.
 5. **Verify** the commit (`git rev-parse HEAD`), the running process (cwd
    `~/python/gebco`, executable `./.venv/bin/gunicorn`) and the answers, first
    on `https://127.0.0.1:8013`, then through NGINX. Note the time at which the
    new version was confirmed.
 6. **Purge old responses** if answers changed; see below. Verify again.
 
-To roll back, check out the commit noted in step 1, rebuild the `.venv` if
-dependencies differ, restart `gebco`, verify, and purge again.
+To roll back, check out the commit noted in step 1 and restart `gebco`. If
+dependencies differ, use the order of step 4 instead: stop, check out, block B
+with that commit as `TARGET`, start. Then verify, and purge again.
 
 ### Purge old GEBCO responses
 
 NGINX keeps answers for 10 days in a directory shared with other APIs.
 `../scripts/purge_gebco_cache.py` removes only those of the GEBCO endpoints
 (`/gebco`, `/gebco/`, `/gebco/swagger`, `/gebco/openapi.json`, with any query)
-on this VM's host, written before `--before`: the time noted in step 5, **per VM**, always
-with its offset. If in doubt take a later time; a new answer that is removed is
-only fetched again. Start with a dry run, the default:
+on this VM's host, written before `--before`: the time noted in step 5, **per
+VM**, always with its offset. If in doubt take a later time; a new answer that
+is removed is only fetched again. Start with a dry run, the default:
 
 ```bash
-cd ~/python/gebco
+cd ~/python/gebco &&
 sudo -u nginx /usr/bin/python3 -I -B - \
   --target vm37 \
   --before '<time>' \
@@ -365,9 +370,12 @@ The script comes through standard input, because the user `nginx`, who owns the
 cache, usually cannot read the checkout. Do not loosen permissions for this.
 sudo asks for the password in the terminal; a person types it.
 
-Check the numbers. `Unreadable or unrecognised` should be 0. Then remove:
+**Judge a run by the statistics it prints, not by the exit status alone.**
+Without them, from `Target:` to `Errors:`, nothing was scanned. `Unreadable or
+unrecognised` should be 0. Then remove:
 
 ```bash
+cd ~/python/gebco &&
 sudo -u nginx /usr/bin/python3 -I -B - \
   --target vm37 \
   --before '<time>' \
@@ -375,14 +383,45 @@ sudo -u nginx /usr/bin/python3 -I -B - \
   < scripts/purge_gebco_cache.py
 ```
 
-On VM34 use `--target vm34` and `--confirm-host ecodata.odb.ntu.edu.tw`. If the
-checkout does not contain the script yet, use it without moving the deployed
-commit:
+On VM34 use `--target vm34` and `--confirm-host ecodata.odb.ntu.edu.tw`.
+
+If the deployed checkout does not contain the script yet, run it from a
+reviewed commit without moving the checkout. In Bash:
 
 ```bash
-git show origin/main:scripts/purge_gebco_cache.py | sudo -u nginx /usr/bin/python3 -I -B - \
-  --target vm34 --before '<time>'
+REV='<full SHA of the reviewed commit>'
+
+gebco_purge() (
+  set -o pipefail
+  cd "$HOME/python/gebco" &&
+  [ -n "$REV" ] && [ "$(git rev-parse --verify "$REV^{commit}")" = "$REV" ] &&
+  git cat-file -e "$REV:scripts/purge_gebco_cache.py" &&
+  git show "$REV:scripts/purge_gebco_cache.py" |
+    sudo -u nginx /usr/bin/python3 -I -B - "$@"
+)
 ```
+
+```bash
+git -C "$HOME/python/gebco" fetch origin main
+```
+
+```bash
+gebco_purge --target vm34 --before '<time>'
+```
+
+Only after the statistics of this dry run were checked, in the same shell:
+
+```bash
+gebco_purge --target vm34 --before '<time>' --apply --confirm-host ecodata.odb.ntu.edu.tw
+```
+
+* `git fetch` updates `origin/main` only; the deployed files do not change.
+* Use the full SHA of a commit that was reviewed and contains the script, not
+  `origin/main`, a branch or a short SHA: these are refused or can move. `REV`
+  stays the same for the dry run and for `--apply`, so both run the same code.
+* If the commit or the script is missing, the function returns a non-zero
+  status before it calls sudo, and prints no statistics. A plain `git show ... | sudo ... python3 -` would not:
+  Python gets an empty program, does nothing and reports success.
 
 To verify, repeat the dry run, which should find 0 candidates, and compare the
 content of a few answers through NGINX. A `HIT` alone proves nothing.
@@ -414,25 +453,47 @@ Limits:
 
 ### Build the environment
 
-This builds `.venv` in the **current directory** from the `uv.lock` there. For a
-trial with changed dependencies that is the temporary directory; for the switch
-it is the checkout, after the merge and with `gebco` stopped:
+Needed only if dependencies changed. `uv sync` and
+`install_polars_variant.sh` both work on the `.venv` of the **current
+directory**, so there is one block for each place. Each runs in a subshell and
+stops at the first error.
+
+**A. For the trial**, in the temporary directory of step 3. Production is not
+touched:
 
 ```bash
-cd ~/python/gebco
-"$HOME/.local/bin/uv" sync --frozen --python 3.11
-UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
+STAGE='<temporary directory with the exported target>'
+(
+  set -eu
+  cd "${STAGE:?is empty}"
+  [ "$(pwd -P)" != "$(cd "$HOME/python/gebco" && pwd -P)" ] || { echo "STAGE is the production checkout" >&2; exit 1; }
+  [ -f pyproject.toml ] && [ -f uv.lock ] || { echo "no exported target in STAGE" >&2; exit 1; }
+  unset UV_PROJECT_ENVIRONMENT TARGET_PYTHON
+  "$HOME/.local/bin/uv" sync --frozen --python 3.11
+  UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
+)
+```
+
+**B. For the switch**, in the production checkout. Only with `gebco` stopped and
+the checkout already at the target:
+
+```bash
+TARGET='<full SHA of the target>'
+(
+  set -eu
+  cd "$HOME/python/gebco"
+  [ "$(git rev-parse HEAD)" = "${TARGET:?is empty}" ] || { echo "the checkout is not at TARGET" >&2; exit 1; }
+  unset UV_PROJECT_ENVIRONMENT TARGET_PYTHON
+  "$HOME/.local/bin/uv" sync --frozen --python 3.11
+  UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
+)
 ```
 
 > **Non-interactive SSH may not find `uv`.** `uv` lives in `~/.local/bin`,
-> which a non-interactive `ssh host '<command>'` PATH often omits, so the
-> commands above fail with `uv: command not found` even though they work in
-> an interactive login shell. Call it by absolute path, or export it once:
->
-> ```bash
-> "$HOME/.local/bin/uv" sync --frozen --python 3.11
-> UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
-> ```
+> which a non-interactive `ssh host '<command>'` PATH often omits; the command
+> then fails with `uv: command not found` even though it works in an
+> interactive login shell. The blocks therefore call it by its absolute path
+> and pass it on as `UV_BIN`.
 
 Why the second step exists:
 
@@ -444,13 +505,14 @@ Why the second step exists:
 
 So the supported deployment pattern is:
 
-1. Build the base root `.venv` with `uv sync`.
-2. Run `./scripts/install_polars_variant.sh auto`.
+1. Build the base `.venv` with `uv sync`, in the right directory (A or B).
+2. Run `./scripts/install_polars_variant.sh auto` in the same directory.
 3. Let that helper choose:
    * `polars==1.26.0` on modern CPUs
    * `polars-lts-cpu==1.26.0` on older CPUs
 
-You can override the selection explicitly if needed:
+You can override the selection explicitly if needed. This also changes the
+`.venv` of the current directory:
 
 ```bash
 POLARS_PACKAGE=polars ./scripts/install_polars_variant.sh
