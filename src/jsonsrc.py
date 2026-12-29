@@ -390,6 +390,12 @@ def _fetch_url(url: str) -> object:
         ) from exc
 
 
+def is_inline_json(jsonsrc: str) -> bool:
+    """H1 layer 1: JSON objects/arrays start with { or [ after whitespace;
+    anything else is treated as a URL."""
+    return jsonsrc.lstrip()[:1] in ("{", "[")
+
+
 def load_jsonsrc(jsonsrc: str) -> object:
     """Parse `jsonsrc` — either an inline JSON string or a URL.
 
@@ -401,10 +407,7 @@ def load_jsonsrc(jsonsrc: str) -> object:
     if jsonsrc is None or jsonsrc == "":
         raise JsonSrcError("jsonsrc is empty", reason="empty_input")
 
-    # H1 layer 1: inline-first dispatch. JSON objects/arrays start with
-    # { or [ after whitespace; anything else is treated as a URL.
-    stripped = jsonsrc.lstrip()
-    if stripped[:1] in ("{", "["):
+    if is_inline_json(jsonsrc):
         try:
             return json.loads(jsonsrc)
         except json.JSONDecodeError as exc:
@@ -412,6 +415,13 @@ def load_jsonsrc(jsonsrc: str) -> object:
             # position leaks nothing about our network.
             raise JsonSrcError(
                 f"inline jsonsrc is not valid JSON: {exc}",
+                reason="inline_invalid_json",
+            ) from exc
+        except (ValueError, RecursionError) as exc:
+            # Valid syntax beyond the parser's limits: an integer with
+            # thousands of digits, or extreme nesting.
+            raise JsonSrcError(
+                "inline jsonsrc exceeds JSON parser limits",
                 reason="inline_invalid_json",
             ) from exc
 

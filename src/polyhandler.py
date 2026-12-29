@@ -1,55 +1,26 @@
+"""GeoJSON geometry -> elevation rows.
+
+v0.5.8: input is validated and put into a consistent longitude frame first
+(``src.geojson_input`` / ``src.lonframe``). Polygons are no longer split at
+180°. The whole polygon, holes included, stays in one continuous frame and the
+*grid* is shifted by 360° for the part beyond 180°. Seams therefore cannot
+change its topology or drop pieces of it.
+"""
 import gc
-import polars as pl
-import numpy as np
 import json
+
+import numpy as np
+import polars as pl
 import shapely
-from shapely.geometry import shape, Polygon, LineString
+from shapely.geometry import LineString, mapping
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import split
-from src.zprofile import zprofile, zdata_bbox
-from src.xmeridian import whichSide
-from src.modes import parse_modes
+
 import src.config as config
-
-
-def transform_coords_to_360(polygon):
-    """Transform polygon coordinates from -180 - 180 to 0 - 360 range."""
-
-    def transform_coord(lon, lat):
-        return [(lon + 360 if lon < 0 else lon), lat]
-
-    # here polygon not from a shape(geom) but already a geometry, so that cannot use polygon.exterior.coords
-    transformed_coords = [
-        transform_coord(lon, lat) for lon, lat in shapely.get_coordinates(polygon)
-    ]
-    return Polygon(transformed_coords)
-
-
-def is_right_polygon(polygon):
-    """Check if the polygon is the right part (east of the 180-degree meridian)."""
-    return all(0 <= lon <= 180 for lon, _ in polygon.exterior.coords)
-
-
-def transform_back_to_180(coords, isRight=False):
-    """Transform coordinates back to -180 to 180 range."""
-    arc = config.arc
-
-    def transform(lon):
-        if isRight:
-            return 180 - 0.01 / arc if lon == 180 else lon
-        else:
-            return (
-                -180 + 0.01 / arc if lon == 180 else (lon - 360 if lon > 180 else lon)
-            )
-
-    return [[transform(lon), lat] for lon, lat in coords]
-
-
-def split_polygon_at_180(polygon):
-    """Split a polygon at the 180-degree longitude line in 0-360 coordinate system."""
-    transformed_polygon = transform_coords_to_360(polygon)
-    splitter = LineString([(180, 90), (180, -90)])
-    return split(transformed_polygon, splitter)
+from src.geojson_input import parse_geojson, parse_geometry
+from src.lonframe import centres_on_rings
+from src.lonmath import TOL_DEG
+from src.modes import parse_modes
+from src.zprofile import zdata_bbox, zprofile
 
 
 def coords_zprof(coords, line_id, mode, sample, *, stats_out=None):
@@ -76,39 +47,28 @@ def process_linestring(line, line_id, mode, sample, *, stats_list=None):
 
 
 def process_polygon_part(
-    polygon, line_id, mode, crosses_180=False, isRight=False, poly_sample=5
+    polygon, bounds, line_id, mode, crosses_180=False, isRight=False, poly_sample=5
 ):
-    """Build the per-cell DataFrame for a polygon (or polygon half on
-    cross-180 splits).
+    """Build the per-cell DataFrame for the part of ``polygon`` on one side
+    of the 180° meridian.
 
-    v0.5.4 W2-B — instead of one ``meshgrid + shapely.points + contains``
-    call over the entire strided bbox (which forced peak RSS to scale
-    with the bbox and made the cross-180 thin case allocate ~8 GB for
-    only ~132k output rows — see ``dev2026/TESTING.md`` Phase D2), we now
-    process the bbox in latitude-row batches of size
-    ``GEBCO_POLYGON_ROW_BATCH`` (default 5000). Each batch builds its own
-    meshgrid + shapely points + contains mask, harvests the matched
-    cells into output buffers, then frees the per-batch temporaries.
+    ``polygon`` is the complete, prepared polygon in its continuous frame.
+    ``bounds`` is the bbox of this side in grid coordinates ([-180, 180]). For
+    the side east of the meridian (``crosses_180 and not isRight``) the
+    polygon frame is grid longitude + 360.
 
-    Semantics are byte-equal to v0.5.3:
-      * the cells selected are exactly those whose centres fall inside
-        ``trans_poly`` (``shapely.contains`` is run on each cell centre
-        independently, same as before);
-      * lon360 normalisation, sort order, and ``lineid`` / ``distance``
-        columns are applied after concatenation, so column shape /
-        dtype match v0.5.3 exactly;
-      * empty polygons (zero matches) return the same empty-schema
-        DataFrame the legacy code produced after sort.
+    A cell is selected when its centre lies strictly inside the polygon:
+    centres on the exterior ring or on a hole's ring, within
+    ``src.lonmath.TOL_DEG``, are excluded.
+
+    v0.5.4 W2-B — the bbox is tested in latitude-row batches of about
+    ``GEBCO_POLYGON_BATCH_CELLS`` cells, which bounds peak RSS. Sorting and
+    the ``lineid`` / ``distance`` columns are applied after concatenation.
     """
     # v0.5.3 H4: cache parsed mode tokens once per call.
     _modes = parse_modes(mode)
-    if crosses_180:
-        trans_coords = transform_back_to_180(polygon.exterior.coords, isRight)
-    else:
-        trans_coords = transform_back_to_180(shapely.get_coordinates(polygon), isRight)
-    trans_poly = Polygon(trans_coords)
-    shapely.prepare(trans_poly)
-    minx, miny, maxx, maxy = shapely.bounds(trans_poly)
+    minx, miny, maxx, maxy = bounds
+    lon_shift = 360.0 if crosses_180 and not isRight else 0.0
     subset_data = zdata_bbox(
         (minx, miny, maxx, maxy), crosses_180, isRight, poly_sample
     )
@@ -122,6 +82,7 @@ def process_polygon_part(
     elev_vals = subset_data.elevation.values
     n_lats = lat_vals.size
     n_lons = lon_vals.size
+    on_ring_rows, on_ring_cols = centres_on_rings(polygon, lon_vals + lon_shift, lat_vals)
 
     # Output buffers — each entry contains the matched cells from one
     # row-batch. We use lists of ndarrays + np.concatenate at the end so
@@ -177,7 +138,11 @@ def process_polygon_part(
         # the pre-round-3 mask (verified on a 1M-point uniform sample).
         flat_lon = chunk_lon_mesh.ravel()
         flat_lat = chunk_lat_mesh.ravel()
-        mask = shapely.contains_xy(trans_poly, flat_lon, flat_lat)
+        mask = shapely.contains_xy(
+            polygon, flat_lon + lon_shift if lon_shift else flat_lon, flat_lat
+        )
+        here = (on_ring_rows >= row_start) & (on_ring_rows < row_end)
+        mask[(on_ring_rows[here] - row_start) * n_lons + on_ring_cols[here]] = False
         if not mask.any():
             del chunk_lon_mesh, chunk_lat_mesh, flat_lon, flat_lat, mask
             if multi_batch:
@@ -242,49 +207,38 @@ def process_polygon_part(
     return df
 
 
+def _side_bounds(polygon, west, east):
+    """bbox of the part of ``polygon`` between two longitudes, or None."""
+    part = shapely.intersection(polygon, shapely.box(west, -90, east, 90))
+    return None if part.is_empty else shapely.bounds(part)
+
+
 def process_polygon(polygon, line_id, mode, poly_sample):
-    _modes = parse_modes(mode)  # v0.5.3 H4
-    minx, miny, maxx, maxy = shapely.bounds(polygon)
-    # crosses_180 = minx < -170 and maxx > 170
-    crosses_180 = whichSide([minx], [maxx]) == "away-zero"
+    """``polygon`` must come from ``src.geojson_input`` (continuous frame,
+    starting in [-180, 180) and at most 360° wide)."""
+    minx, _, maxx, _ = shapely.bounds(polygon)
+    shapely.prepare(polygon)
+    if maxx <= 180 + TOL_DEG:
+        return process_polygon_part(
+            polygon, shapely.bounds(polygon), line_id, mode, False, False, poly_sample
+        )
 
-    if crosses_180:
-        split_poly = split_polygon_at_180(polygon)
-        # dataframes=[]
-        left_df, right_df = None, None
-
-        for part in split_poly.geoms:
-            if part.is_empty:
-                continue
-            isRight = is_right_polygon(part) if crosses_180 else False
-            df = process_polygon_part(
-                part, line_id, mode, crosses_180, isRight, poly_sample
-            )
-            # dataframes.append(df)
-            if isRight:
-                right_df = df
-            else:
-                left_df = df
-        # df = pl.concat(dataframes)
-        # Determine the order of concatenation based on mode
-        if "lon360" in _modes:
-            if right_df is not None and left_df is not None:
-                df = pl.concat([right_df, left_df])
-            elif right_df is not None:
-                df = right_df
-            else:
-                df = left_df
-        else:
-            if right_df is not None and left_df is not None:
-                df = pl.concat([left_df, right_df])
-            elif left_df is not None:
-                df = left_df
-            else:
-                df = right_df
-    else:
-        df = process_polygon_part(polygon, line_id, mode, False, False, poly_sample)
-
-    return df
+    # Crosses 180°: one pass per side, each with its own sampling lattice.
+    # `right` is the side west of the meridian (lon < 180).
+    right = _side_bounds(polygon, minx, 180.0)
+    left = _side_bounds(polygon, 180.0, maxx)
+    if left is not None:
+        left = (left[0] - 360, left[1], left[2] - 360, left[3])
+    sides = [(right, True), (left, False)]
+    if "lon360" not in parse_modes(mode):
+        sides.reverse()
+    return pl.concat(
+        [
+            process_polygon_part(polygon, bounds, line_id, mode, True, is_right, poly_sample)
+            for bounds, is_right in sides
+            if bounds is not None
+        ]
+    )
 
 
 def _finalize_line_stats(stats_out: dict, line_stats: list[dict]) -> None:
@@ -301,6 +255,25 @@ def _finalize_line_stats(stats_out: dict, line_stats: list[dict]) -> None:
     stats_out["any_sparse"] = any(s.get("use_sparse", False) for s in line_stats)
 
 
+def _leaves(geometry):
+    """Yield the parts that get their own ``lineid``, in document order."""
+    if geometry.geom_type in {"MultiLineString", "MultiPolygon", "GeometryCollection"}:
+        for part in geometry.geoms:
+            yield from _leaves(part)
+    else:
+        yield geometry
+
+
+def _parse(geojson_input):
+    if isinstance(geojson_input, BaseGeometry):
+        if geojson_input.geom_type == "LinearRing":
+            geojson_input = LineString(geojson_input.coords)
+        return [parse_geometry(mapping(geojson_input))], False
+    if isinstance(geojson_input, str):
+        geojson_input = json.loads(geojson_input)
+    return parse_geojson(geojson_input)
+
+
 def polyhandler(
     geojson_input,
     line_id=0,
@@ -309,16 +282,14 @@ def polyhandler(
     poly_sample=5,
     *,
     stats_out=None,
-    _stats_root=True,
 ):
+    """Return ``(DataFrame, next_line_id)`` for a GeoJSON object or a Shapely
+    geometry. Raises ``InvalidInput`` before reading any data if it is
+    malformed."""
     dataframes = []
-    hasFeature = False
-    line_stats = None
-    if stats_out is not None:
-        line_stats = stats_out.setdefault("_line_parts", [])
+    line_stats = [] if stats_out is not None else None
     # v0.5.3 H4: ensure "dataframe" is in the mode string using set membership;
-    # `mode` stays a string because it's passed through to internal calls and
-    # recursive polyhandler() invocations that downstream parse_modes() again.
+    # `mode` stays a string because internal calls parse_modes() again.
     _modes = parse_modes(mode)
     if "dataframe" not in _modes:
         mode = "dataframe" if not mode else mode + ",dataframe"
@@ -337,118 +308,83 @@ def polyhandler(
     if "lineid" in _modes:
         consistent_schema["lineid"] = pl.Int16
 
-    if isinstance(geojson_input, BaseGeometry):
-        geometry = geojson_input
-    elif "type" in geojson_input or isinstance(geojson_input, str):
-        if isinstance(geojson_input, str):
-            geojson = json.loads(geojson_input)
-        else:
-            geojson = geojson_input
+    geometries, is_feature = _parse(geojson_input)
 
-        if geojson["type"] == "FeatureCollection" or geojson["type"] == "Feature":
-            hasFeature = True
-            pts_coords = []
-            if geojson["type"] == "FeatureCollection":
-                geometries = geojson["features"]
-            else:
-                geometries = [geojson]
-            # print("Got Feature collection and 0: ", geojson["features"][0]["geometry"])
-            for feature in geometries:
-                geom = feature["geometry"]
-                if geom["type"] == "Point" and "connect_pt" in _modes:
-                    pts_coords.append(geom["coordinates"])
-                elif geom["type"] == "MultiPoint" and "connect_pts" in _modes:
-                    pts_coords.extend(geom["coordinates"])
-                else:
-                    # print("Feature in collection: ", geom["type"], " and now pts_coords: ", pts_coords)
-                    if len(pts_coords) > 0:
-                        part_stats = {} if line_stats is not None else None
-                        df = coords_zprof(
-                            np.array(pts_coords), line_id, mode, sample, stats_out=part_stats
-                        )
-                        if line_stats is not None:
-                            line_stats.append(part_stats)
-                        dataframes.append(df)
-                        line_id += 1
-                        pts_coords = []
+    # connect_pt / connect_pts: consecutive point features form one line.
+    pts_coords = []
 
-                    geometry = shape(geom)
-                    df, line_id = polyhandler(
-                        geometry, line_id, mode, sample, poly_sample, stats_out=stats_out, _stats_root=False
-                    )
-                    dataframes.append(df)
-
-            if len(pts_coords) > 0:
-                part_stats = {} if line_stats is not None else None
-                df = coords_zprof(np.array(pts_coords), line_id, mode, sample, stats_out=part_stats)
-                if line_stats is not None:
-                    line_stats.append(part_stats)
-                dataframes.append(df)
-                line_id += 1
-        else:
-            geometry = shape(geojson)
-    else:
-        raise ValueError("Input must be a GeoJSON object or a Shapely Geometry")
-
-    if not hasFeature:
-        geom_type = geometry.geom_type
-
-        if geom_type in {"Point", "LineString", "LinearRing", "MultiPoint"}:
-            df = process_linestring(geometry, line_id, mode, sample, stats_list=line_stats)
-            dataframes.append(df)
-            line_id += 1
-        elif geom_type == "Polygon":
-            df = process_polygon(geometry, line_id, mode, poly_sample)
-            dataframes.append(df)
-            line_id += 1
-        elif geom_type == "MultiLineString":
-            for part in geometry.geoms:
-                df = process_linestring(part, line_id, mode, sample, stats_list=line_stats)
-                dataframes.append(df)
-                line_id += 1
-        elif geom_type == "MultiPolygon":
-            for polygon in geometry.geoms:
-                df = process_polygon(polygon, line_id, mode, poly_sample)
-                dataframes.append(df)
-                line_id += 1
-        elif geom_type == "GeometryCollection":
-            for part in geometry.geoms:
-                part_df, line_id = polyhandler(
-                    part, line_id, mode, sample, poly_sample, stats_out=stats_out, _stats_root=False
+    def flush_points():
+        nonlocal line_id
+        if pts_coords:
+            part_stats = {} if line_stats is not None else None
+            dataframes.append(
+                (
+                    coords_zprof(
+                        np.array(pts_coords), line_id, mode, sample, stats_out=part_stats
+                    ),
+                    line_id,
                 )
-                dataframes.append(part_df)
-
-    if dataframes:
-        # return pl.concat([df.cast(consistent_schema) for df in dataframes]), line_id
-        df = pl.concat([df.cast(consistent_schema) for df in dataframes])
-        # 202502 add truncated mode: Apply truncation if "truncate" mode is enabled
-        if "truncate" in _modes:
-            df = df.with_columns(
-                [
-                    pl.col("longitude").round(5),
-                    pl.col("latitude").round(5),
-                ]
             )
+            if line_stats is not None:
+                line_stats.append(part_stats)
+            line_id += 1
+            pts_coords.clear()
 
-        # Ensure ALL longitudes are in 0-360 range if "lon360" mode is set
-        if "lon360" in _modes:
-            df = df.with_columns(
-                pl.when(pl.col("longitude") < 0)
-                .then(pl.col("longitude") + 360)
-                .otherwise(pl.col("longitude"))
-                .alias("longitude")
-            )
+    for geometry in geometries:
+        if is_feature and (
+            (geometry.geom_type == "Point" and "connect_pt" in _modes)
+            or (geometry.geom_type == "MultiPoint" and "connect_pts" in _modes)
+        ):
+            pts_coords.extend(shapely.get_coordinates(geometry).tolist())
+            continue
+        flush_points()
+        for part in _leaves(geometry):
+            if part.geom_type == "Polygon":
+                df = process_polygon(part, line_id, mode, poly_sample)
+            else:
+                df = process_linestring(part, line_id, mode, sample, stats_list=line_stats)
+            dataframes.append((df, line_id))
+            line_id += 1
+    flush_points()
 
-        # v0.5.3 H5: invariant — zonly mode must not emit `distance` column.
-        if "zonly" in _modes:
-            assert "distance" not in df.columns, (
-                "polyhandler invariant violated: zonly mode produced distance column"
-            )
+    if stats_out is not None:
+        _finalize_line_stats(stats_out, line_stats)
 
-        if stats_out is not None and _stats_root:
-            _finalize_line_stats(stats_out, stats_out.pop("_line_parts", []))
-        return df, line_id
-    else:
-        if stats_out is not None and _stats_root:
-            _finalize_line_stats(stats_out, stats_out.pop("_line_parts", []))
+    if not dataframes:
         return pl.DataFrame([], schema=consistent_schema), line_id
+
+    frames = [df.cast(consistent_schema) for df, _ in dataframes]
+    if len({tuple(df.columns) for df in frames}) > 1:
+        # Lines always carry `lineid`; polygons only in lineid mode, and in a
+        # different position. A mixed collection needs one common layout.
+        columns = [c for c in ("longitude", "latitude", "z", "distance") if c in consistent_schema]
+        lineid_type = consistent_schema.get("lineid", pl.Int32)
+        frames = [
+            df.select(*columns, pl.lit(part_id).cast(lineid_type).alias("lineid"))
+            for df, (_, part_id) in zip(frames, dataframes)
+        ]
+    df = pl.concat(frames)
+    # 202502 add truncated mode: Apply truncation if "truncate" mode is enabled
+    if "truncate" in _modes:
+        df = df.with_columns(
+            [
+                pl.col("longitude").round(5),
+                pl.col("latitude").round(5),
+            ]
+        )
+
+    # Ensure ALL longitudes are in 0-360 range if "lon360" mode is set
+    if "lon360" in _modes:
+        df = df.with_columns(
+            pl.when(pl.col("longitude") < 0)
+            .then(pl.col("longitude") + 360)
+            .otherwise(pl.col("longitude"))
+            .alias("longitude")
+        )
+
+    # v0.5.3 H5: invariant — zonly mode must not emit `distance` column.
+    if "zonly" in _modes:
+        assert "distance" not in df.columns, (
+            "polyhandler invariant violated: zonly mode produced distance column"
+        )
+    return df, line_id

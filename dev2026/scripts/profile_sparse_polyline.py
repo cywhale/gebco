@@ -66,9 +66,8 @@ def _bench_stages(repo_root: Path, zarr_path: Path,
     config.MAX_BBOX_CELLS_LINE = 10**12
     config.ds = _open_zarr(zarr_path)
 
-    from src.zprofile import (
-        gridded_arcsec, _push_dist_buf, _seg_km,
-    )
+    from src.line_planner import gridded_arcsec
+    from src.zprofile import _push_dist_buf
     from src.xmeridian import crossBoundary
 
     rng = np.random.default_rng(seed)

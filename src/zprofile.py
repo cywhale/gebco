@@ -1,15 +1,14 @@
 import numpy as np
 import polars as pl
-import math
 from geopy.distance import geodesic
 import pyproj
 from fastapi import status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, ORJSONResponse
 import src.config as config
-from src.line_planner import gridded_arcsec, plan_line_cells
+from src.line_planner import plan_line_cells, plan_points
+from src.lonmath import TOL_DEG
 from src.modes import parse_modes
-from src.xmeridian import crossBoundary
 
 # v0.5.4 W1 H9 round-3 — pyproj.Geod.inv is byte-equal to
 # geopy.distance.geodesic (both use WGS84 / Karney geographiclib internally,
@@ -52,16 +51,15 @@ class BboxTooLarge(Exception):
         super().__init__(
             f"{self.path} {self.kind} too large: "
             f"{self.requested:,} > cap {self.cap:,}; "
-            f"narrow your range or "
-            f"{'increase sample=N' if self.kind == 'polygon_cells' else 'reduce span'}."
+            # The caps count raw cells, before `sample`: do not suggest it.
+            f"reduce the requested area or split it into smaller requests."
         )
 
 
 def curDist(loc, dis=np.empty(shape=[0, 1], dtype=float)):
     """Legacy helper kept for back-compat with the dev/ historical notebook.
 
-    The production hot path in ``zprofile()`` now uses ``_push_dist_buf``
-    (list-based, no per-call reallocation) — see v0.5.4 W1 / H9.
+    ``zprofile()`` uses ``_pairwise_km``.
     """
     if len(loc) < 2:
         return 0  # None
@@ -71,8 +69,21 @@ def curDist(loc, dis=np.empty(shape=[0, 1], dtype=float)):
     )
 
 
+def _pairwise_km(loc: np.ndarray) -> np.ndarray:
+    """WGS84 geodesic km from the previous row of ``loc`` (lon, lat); 0 first.
+
+    v0.5.8: computed once from the finished coordinates, so ``distance`` always
+    describes the rows returned, also across 0° / 180°.
+    """
+    out = np.zeros(len(loc))
+    if len(loc) > 1:
+        out[1:] = np.asarray(_GEOD_WGS84.line_lengths(loc[:, 0], loc[:, 1])) / 1000.0
+    return out
+
+
 def _push_dist_buf(loc_buf, dis_buf):
-    """v0.5.4 H9 (round 3): list-based replacement for ``curDist``.
+    """v0.5.4 H9 (round 3): list-based replacement for ``curDist``. Not used in
+    production since v0.5.8; kept for dev2026/scripts/profile_sparse_polyline.
 
     Reads the last two (lon, lat) tuples from ``loc_buf`` and appends the
     WGS84 geodesic km distance into ``dis_buf`` via ``_seg_km`` (pyproj
@@ -142,60 +153,6 @@ def _read_sparse_line_values(ds, plan) -> np.ndarray | None:
     return uniq_values[plan.inverse]
 
 
-def _line_chunk_budget_global(ds, global_lat, global_lon):
-    """(touched_chunks, projected_cells, (lat_chunk, lon_chunk)) for raw global
-    cell indices. Like ``_line_chunk_budget`` but driven by index arrays (the
-    legacy line walk's ``idx1`` + base) rather than a ``LinePlan``."""
-    elev = ds["elevation"]
-    lat_chunk, lon_chunk = elev.encoding.get("chunks", (0, 0))
-    if not lat_chunk or not lon_chunk or global_lat.size == 0:
-        return 0, 0, (lat_chunk, lon_chunk)
-    chunk_ids = np.stack((global_lat // lat_chunk, global_lon // lon_chunk), axis=1)
-    touched = int(np.unique(chunk_ids, axis=0).shape[0])
-    return touched, int(touched * lat_chunk * lon_chunk), (int(lat_chunk), int(lon_chunk))
-
-
-def _read_cells_by_chunk(ds, global_lat, global_lon):
-    """Gather elevation for global ``(lat, lon)`` cell indices, reading only the
-    touched Zarr chunks instead of materialising the enclosing bbox.
-
-    Order-preserving and duplicate-safe (one value per input index, in input
-    order). Byte-identical to ``ds["elevation"].values[lat, lon]`` but bounded
-    to the touched chunks. This is the same read strategy as the v0.5.5 sparse
-    ``zonly`` reader (`_read_sparse_line_values`), generalised so the
-    distance/`truncate` (non-`zonly`) line path can share it — the key to not
-    over-materialising (and not prematurely 413-ing) cross-180° lines whose
-    enclosing bbox spans the whole grid width. Returns ``None`` when chunk
-    metadata is unavailable so callers fall back to a dense read.
-    """
-    elev = ds["elevation"]
-    lat_chunk, lon_chunk = elev.encoding.get("chunks", (0, 0))
-    if not lat_chunk or not lon_chunk:
-        return None
-    n = int(global_lat.shape[0])
-    if n == 0:
-        return np.empty((0,), dtype=elev.dtype)
-    out = np.empty((n,), dtype=elev.dtype)
-    raw_elev = getattr(config, "elev_zarr", None)
-    chunk_row = global_lat // lat_chunk
-    chunk_col = global_lon // lon_chunk
-    by_chunk: dict[tuple[int, int], list[int]] = {}
-    for pos, cid in enumerate(zip(chunk_row.tolist(), chunk_col.tolist())):
-        by_chunk.setdefault(cid, []).append(pos)
-    for (cr, cc), positions in by_chunk.items():
-        lat0 = int(cr * lat_chunk)
-        lat1 = min(lat0 + lat_chunk, elev.shape[0])
-        lon0 = int(cc * lon_chunk)
-        lon1 = min(lon0 + lon_chunk, elev.shape[1])
-        if raw_elev is not None:
-            chunk = raw_elev[lat0:lat1, lon0:lon1]
-        else:
-            chunk = elev.isel(lat=slice(lat0, lat1), lon=slice(lon0, lon1)).values
-        pos_arr = np.asarray(positions, dtype=np.int64)
-        out[pos_arr] = chunk[global_lat[pos_arr] - lat0, global_lon[pos_arr] - lon0]
-    return out
-
-
 def _record_line_stats(
     stats_out: dict | None,
     *,
@@ -253,9 +210,13 @@ def zdata_bbox(bbox, crosses_180=False, isRight=False, sample=5):
             kind="polygon_cells",
         )
     # print("Debug left, right to slice: ", lftx, rgtx, " and bbox: ", bbox, " and condition: ", crosses_180, isRight)
+    # The first cell fixes the sampling lattice of the whole side: it is the
+    # first one whose centre is at most a quarter cell before the bbox. When
+    # an edge is exactly a quarter cell past a centre, the last bit of the
+    # coordinate must not decide: TOL_DEG includes that centre, always.
     subset_data = ds.sel(
-        lon=slice(lftx, rgtx, sample),
-        lat=slice(miny - 0.25 / arc, maxy + 1.5 / arc, sample),
+        lon=slice(lftx - TOL_DEG, rgtx, sample),
+        lat=slice(miny - 0.25 / arc - TOL_DEG, maxy + 1.5 / arc, sample),
     )
     return subset_data
 
@@ -272,497 +233,90 @@ def zprofile(loni, lati, mode, sample=1, *, stats_out: dict | None = None):
     # global basex
     # global basey
     # global subsetFlag
+    """Elevation at points, or along the lines between them.
+
+    Longitudes may be signed or unsigned, as the caller wrote them. The cell
+    walk, for every mode, is ``plan_line_cells``.
+    """
     ds = config.ds
-    arc = config.arc  # int(3600 / arcsec)  # 15 arc-second
-    basex = config.basex  # 180  # -180 - 180 <==> 0 - 360, half is 180
-    basey = config.basey  # 90  # -90 - 90 <==> 0 - 180, half is 90
-    subsetFlag = True
-    format = "default"
-    # i.e, output all gridded points along the line; otherwise 'point', output only end-points.
-    zonly = False  # don't compute distance function so that can improve speed
-    zmode = "line"
-    # v0.5.3 H4: substring → set tokens. parse_modes() also tolerates
-    # unknown tokens (warning only, not reject) for backward compatibility.
+    arc, basex, basey = config.arc, config.basex, config.basey
+    # v0.5.3 H4: parse_modes() tolerates unknown tokens (warning only).
     modes = parse_modes(mode)
-    if "zonly" in modes:
-        zonly = True
-    if "point" in modes:
-        zmode = "point"
-    if "row" in modes:
-        format = "row"
-    if "dataframe" in modes:
-        format = "dataframe"
+    zonly = "zonly" in modes  # no distance is computed at all
 
     if len(loni) != len(lati):
         if "dataframe" in modes:
             return empty_data()
-        else:
-            # ds.close() # Now handle in lifespan
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content=jsonable_encoder(
-                    {"Error": "Check your input of lon/lat should be in equal length"}
-                ),
-            )
-
-    # May not have exact lon, lat in gridded lon-lat, so need to calculate index
-    elif len(loni) == 1:
-        lon0 = gridded_arcsec(loni[0], basex, arc)
-        lat0 = gridded_arcsec(lati[0], basey, arc)
-        mlon0x = ds["lon"][lon0]
-        mlat0x = ds["lat"][lat0]
-        st1 = ds.sel(lon=mlon0x, lat=mlat0x)
-        loc1 = [loni[0], lati[0]]
-        # O-2: a single point must honour truncate / lon360 in its echoed
-        # coordinates, exactly like the multi-point line path below. Without
-        # this, `mode=lon360` returned the [-180,180] grid-lookup longitude
-        # instead of the requested [0,360] convention.
-        if "truncate" in modes:
-            loc1 = [round(float(loc1[0]), 5), round(float(loc1[1]), 5)]
-        if "lon360" in modes and loc1[0] < 0:
-            loc1 = [loc1[0] + 360, loc1[1]]
-        xt1 = np.array([st1["elevation"].values])
-        if format == "row" or format == "dataframe":
-            if not zonly:
-                # df1= pd.DataFrame({"longitude": loc1[:, 0].tolist(),
-                df1 = pl.DataFrame(
-                    {
-                        "longitude": np.array([loc1[0]]).tolist(),
-                        "latitude": np.array([loc1[1]]).tolist(),
-                        "z": xt1.tolist(),
-                        "distance": np.array([0]).tolist(),
-                    }
-                )
-            else:
-                df1 = pl.DataFrame(
-                    {
-                        "longitude": np.array([loc1[0]]).tolist(),
-                        "latitude": np.array([loc1[1]]).tolist(),
-                        "z": xt1.tolist(),
-                    }
-                )
-        else:
-            if not zonly:
-                out = jsonable_encoder(
-                    {
-                        "longitude": np.array([loc1[0]]).tolist(),
-                        "latitude": np.array([loc1[1]]).tolist(),
-                        "z": xt1.tolist(),
-                        "distance": np.array([0]).tolist(),
-                    }
-                )
-            else:
-                out = jsonable_encoder(
-                    {
-                        "longitude": np.array([loc1[0]]).tolist(),
-                        "latitude": np.array([loc1[1]]).tolist(),
-                        "z": xt1.tolist(),
-                    }
-                )
-    else:
-        # v0.5.5 W2 first-pass integration: line / MultiLineString requests
-        # in zonly mode can use the sparse chunk-aware reader. Point mode and
-        # distance-producing paths stay on the legacy implementation for now.
-        if zmode != "point" and zonly:
-            plan = plan_line_cells(loni, lati, arc, basex, basey)
-            loc1 = plan.loc
-            bbox_subset_cells = plan.bbox_subset_cells
-
-            use_sparse = bbox_subset_cells >= config.LINE_SPARSE_MIN_CELLS
-            if use_sparse:
-                touched_chunks, projected_cells = _line_chunk_budget(plan, ds)
-                if config.MAX_LINE_CHUNKS > 0 and touched_chunks > config.MAX_LINE_CHUNKS:
-                    raise BboxTooLarge(
-                        projected_cells,
-                        config.MAX_LINE_CHUNKS
-                        * ds["elevation"].encoding["chunks"][0]
-                        * ds["elevation"].encoding["chunks"][1],
-                        path="line",
-                        kind="line_chunks",
-                    )
-                xt1 = _read_sparse_line_values(ds, plan)
-                if xt1 is not None:
-                    _record_line_stats(
-                        stats_out,
-                        use_sparse=True,
-                        plan=plan,
-                        touched_chunks=touched_chunks,
-                        projected_cells=projected_cells,
-                        output_rows=plan.loc.shape[0],
-                    )
-                    if "truncate" in modes:
-                        loc1[:, 0] = np.round(loc1[:, 0], 5)
-                        loc1[:, 1] = np.round(loc1[:, 1], 5)
-                    if "lon360" in modes:
-                        loc1[:, 0] = np.where(loc1[:, 0] < 0, loc1[:, 0] + 360, loc1[:, 0])
-
-                    if format == "row" or format == "dataframe":
-                        df1 = pl.DataFrame({"longitude": loc1[:, 0], "latitude": loc1[:, 1], "z": xt1})
-                    else:
-                        out = jsonable_encoder(
-                            {"longitude": loc1[:, 0].tolist(), "latitude": loc1[:, 1].tolist(), "z": xt1.tolist()}
-                        )
-                    if format == "dataframe":
-                        return df1
-                    if format == "row":
-                        return ORJSONResponse(content=df1.to_dicts())
-                    return ORJSONResponse(content=out)
-
-        if zmode == "point":
-            lonk = loni
-            latk = lati
-            brks = [-1]
-        else:
-            ats = crossBoundary(loni, lati)
-            lonk = np.asarray(ats[0])
-            latk = np.asarray(ats[1])
-            brks = ats[2]
-            # autoFly = ats[3]
-            # dirFlag = ats[4] #deprecated
-        # v0.5.4 H9: list-based accumulators. The hot loop below appends
-        # tuples here instead of calling ``np.append`` per iteration (which
-        # reallocates and copies every time). All three are converted to
-        # numpy arrays once after the loop finishes.
-        idx1_buf: list = []
-        loc1_buf: list = []
-        dis1_buf: list = [0.0]
-        mlon0 = np.min(lonk) - 1.5 / arc  # to make it smaller
-        mlon0 = mlon0 if mlon0 > -basex else -basex + 0.00001
-        # mlon1 = np.max(long)
-        mlat0 = np.min(latk) - 1.5 / arc
-        mlat0 = mlat0 if mlat0 > -basey else -basey + 0.00001
-        # v0.5.3 H6 / O-3: the line/point bbox guard now lives at read time
-        # (see the chunk-aware read below). Counting cells from the global
-        # min/max bbox here over-rejected cross-180° lines: crossBoundary
-        # inserts break-points at both ±180, so the bbox spans the full grid
-        # width even for a short transect, tripping a spurious 413 in
-        # non-zonly modes. The read either gathers only touched chunks
-        # (guarded by MAX_LINE_CHUNKS) or, for small lines, does a bounded
-        # dense read (guarded by MAX_BBOX_CELLS_LINE).
-        # mlat1 = np.max(latg)
-        # if do subsetting dataset, reference-0-x,y should be biased
-        mlonbase = gridded_arcsec(mlon0, basex, arc) if subsetFlag else 0
-        mlatbase = gridded_arcsec(mlat0, basey, arc) if subsetFlag else 0
-        # index from gridded_arcsec will change is reference is ds_s1, not ds
-        # mlonidx1 = gridded_arcsec(mlon1, basex, arc)
-        # mlatidx1 = gridded_arcsec(mlat1, basey, arc)
-        preidx = 0
-        for brk in brks:
-            lonx = lonk[preidx:] if brk == -1 else lonk[preidx : (brk + 1)]
-            latx = latk[preidx:] if brk == -1 else latk[preidx : (brk + 1)]
-            if (
-                len(lonx) == 1
-            ):  # only occur because break-points cause a closer-zero end-pt appear in last segment
-                lonidx0 = gridded_arcsec(lonx[0], basex, arc)
-                latidx0 = gridded_arcsec(latx[0], basey, arc)
-                idx1_buf.append((latidx0 - mlatbase, lonidx0 - mlonbase))
-                loc1_buf.append((float(lonx[0]), float(latx[0])))
-                continue
-
-            for i in range(len(lonx) - 1):
-                lonidx0 = gridded_arcsec(lonx[i], basex, arc)
-                latidx0 = gridded_arcsec(latx[i], basey, arc)
-                lonidx1 = gridded_arcsec(lonx[i + 1], basex, arc)
-                latidx1 = gridded_arcsec(latx[i + 1], basey, arc)
-                if zmode == "point":
-                    idx1_buf.append((latidx0 - mlatbase, lonidx0 - mlonbase))
-                    loc1_buf.append((float(lonx[i]), float(latx[i])))
-                    if not zonly:
-                        dist = _seg_km(latx[i], lonx[i], latx[i + 1], lonx[i + 1])
-                        dis1_buf.append(dist)
-                    if i == len(lonx) - 2:
-                        idx1_buf.append((latidx1 - mlatbase, lonidx1 - mlonbase))
-                        loc1_buf.append((float(lonx[i + 1]), float(latx[i + 1])))
-                elif lonidx0 == lonidx1 and latidx0 == latidx1:
-                    idx1_buf.append((latidx0 - mlatbase, lonidx0 - mlonbase))
-                    loc1_buf.append((float(lonx[i]), float(latx[i])))
-                    # to match the same length
-                    if i >= 1 and not zonly:
-                        _push_dist_buf(loc1_buf, dis1_buf)
-                else:
-                    if lonx[i] == lonx[i + 1]:
-                        stepi = -1 if latidx0 > latidx1 else 1
-                        rngi = range(latidx0, latidx1 + stepi, stepi)
-                        leni = len(rngi)
-                        for k, y in enumerate(rngi):
-                            locy0 = (y + 1) / arc - basey
-                            locy0i = int(locy0)
-                            doty0i = (
-                                locy0 - locy0i - 0.25 / arc
-                            )  # a small bias to make sure it's in grid
-                            locy1 = locy0i + doty0i
-                            locy1 = (
-                                basey
-                                if locy1 > basey
-                                else (-basey if locy1 < -basey else locy1)
-                            )
-                            if (
-                                (k < (leni - 1))
-                                or (stepi == 1 and locy1 < latx[i + 1])
-                                or (stepi == -1 and locy1 > latx[i + 1])
-                            ):
-                                idx1_buf.append((y - mlatbase, lonidx0 - mlonbase))
-                                loc1_buf.append((float(lonx[i]), float(locy1)))
-                                if (i >= 1 or k >= 1) and not zonly:
-                                    _push_dist_buf(loc1_buf, dis1_buf)
-
-                    elif latx[i] == latx[i + 1]:
-                        stepi = -1 if lonidx0 > lonidx1 else 1
-                        rngi = range(lonidx0, lonidx1 + stepi, stepi)
-                        leni = len(rngi)
-                        for k, x in enumerate(rngi):
-                            locx0 = (x + 1) / arc - basex
-                            locx0i = int(locx0)
-                            dotx0i = (
-                                locx0 - locx0i - 0.25 / arc
-                            )  # a small bias to make sure it's in grid
-                            locx1 = locx0i + dotx0i
-                            locx1 = (
-                                basex
-                                if locx1 > basex
-                                else (-basex if locx1 < -basex else locx1)
-                            )
-                            if (
-                                (k < (leni - 1))
-                                or (stepi == 1 and locx1 < lonx[i + 1])
-                                or (stepi == -1 and locx1 > lonx[i + 1])
-                            ):
-                                idx1_buf.append((latidx0 - mlatbase, x - mlonbase))
-                                loc1_buf.append((float(locx1), float(latx[i])))
-                                if (i >= 1 or k >= 1) and not zonly:
-                                    _push_dist_buf(loc1_buf, dis1_buf)
-
-                    else:
-                        m = (latx[i + 1] - latx[i]) / (lonx[i + 1] - lonx[i])
-                        b = latx[i] - m * lonx[i]  # y = mx + b
-                        if abs(m) <= 1:
-                            lidx0 = lonidx0
-                            lidx1 = lonidx1
-                        else:
-                            lidx0 = latidx0
-                            lidx1 = latidx1
-
-                        stepi = -1 if lidx0 > lidx1 else 1
-                        rngi = range(lidx0, lidx1 + stepi, stepi)
-                        leni = len(rngi)
-                        for k, s in enumerate(rngi):
-                            if (
-                                k == 0
-                            ):  # should consider internal node not repeated twice
-                                idx1_buf.append(
-                                    (latidx0 - mlatbase, lonidx0 - mlonbase)
-                                )
-                                loc1_buf.append((float(lonx[i]), float(latx[i])))
-                                if i >= 1 and not zonly:
-                                    _push_dist_buf(loc1_buf, dis1_buf)
-
-                            else:
-                                if abs(m) <= 1:
-                                    locx0 = (s + 1) / arc - basex
-                                    locx0i = int(locx0)
-                                    dotx0i = (
-                                        locx0 - locx0i - 0.25 / arc
-                                    )  # a small bias to make sure it's in grid
-                                    locx1 = locx0i + dotx0i
-                                    locx1 = (
-                                        basex
-                                        if locx1 > basex
-                                        else (-basex if locx1 < -basex else locx1)
-                                    )
-                                    locy1 = m * locx1 + b
-                                    locy1 = (
-                                        basey
-                                        if locy1 > basey
-                                        else (-basey if locy1 < -basey else locy1)
-                                    )
-                                    if (
-                                        (k < (leni - 1))
-                                        or (stepi == 1 and locx1 < lonx[i + 1])
-                                        or (stepi == -1 and locx1 > lonx[i + 1])
-                                    ):
-                                        y = gridded_arcsec(locy1, basey, arc)
-                                        idx1_buf.append(
-                                            (y - mlatbase, s - mlonbase)
-                                        )
-                                        loc1_buf.append((float(locx1), float(locy1)))
-                                        if not zonly:
-                                            _push_dist_buf(loc1_buf, dis1_buf)
-                                else:
-                                    locy0 = (s + 1) / arc - basey
-                                    locy0i = int(locy0)
-                                    doty0i = locy0 - locy0i - 0.25 / arc
-                                    locy1 = locy0i + doty0i
-                                    locy1 = (
-                                        basey
-                                        if locy1 > basey
-                                        else (-basey if locy1 < -basey else locy1)
-                                    )
-                                    locx1 = (locy1 - b) / m
-                                    locx1 = (
-                                        basex
-                                        if locx1 > basex
-                                        else (-basex if locx1 < -basex else locx1)
-                                    )
-                                    if (
-                                        (k < (leni - 1))
-                                        or (stepi == 1 and locy1 < latx[i + 1])
-                                        or (stepi == -1 and locy1 > latx[i + 1])
-                                    ):
-                                        x = gridded_arcsec(locx1, basex, arc)
-                                        idx1_buf.append(
-                                            (s - mlatbase, x - mlonbase)
-                                        )
-                                        loc1_buf.append((float(locx1), float(locy1)))
-                                        if not zonly:
-                                            _push_dist_buf(loc1_buf, dis1_buf)
-
-                if zmode != "point" and i == len(lonx) - 2:
-                    idx1_buf.append((latidx1 - mlatbase, lonidx1 - mlonbase))
-                    loc1_buf.append((float(lonx[i + 1]), float(latx[i + 1])))
-                    if not zonly:
-                        _push_dist_buf(loc1_buf, dis1_buf)
-            # end loop-i
-            if brk != -1:
-                if not zonly:
-                    dist = _seg_km(
-                        latk[brk], lonk[brk], latk[brk + 1], lonk[brk + 1]
-                    )
-                    dis1_buf.append(dist)
-                preidx = brk + 1
-        # end loop-brks
-        # v0.5.4 H9: convert buffers to numpy arrays once, matching the
-        # shapes/dtypes the downstream slicing and DataFrame builds expect.
-        if idx1_buf:
-            # NOTE: must be a 64-bit index dtype. The v0.5.4 H9 refactor used
-            # np.int16 here, but bbox-relative cell indices reach ~86399 for
-            # cross-180° lines (crossBoundary inserts break-points at both
-            # ±180, so mlonbase≈0 and the subset spans the full grid width).
-            # int16 (max 32767) silently wraps those to garbage columns, so
-            # the API read the wrong ocean. The pre-H9 np.append code was
-            # correct only because np.append promoted the array to int64.
-            idx1 = np.asarray(idx1_buf, dtype=np.int64)
-        else:
-            idx1 = np.empty(shape=(0, 2), dtype=np.int64)
-        if loc1_buf:
-            loc1 = np.asarray(loc1_buf, dtype=float)
-        else:
-            loc1 = np.empty(shape=(0, 2), dtype=float)
-        dis1 = np.asarray(dis1_buf, dtype=float)
-        # mlon0 = np.min(lonx) #may cause slice offset to mlonbase, an offset +-1
-        mlon1 = np.max(lonk) + 1.5 / arc  # to make it larger
-        mlon1 = mlon1 if mlon1 <= basex else basex - 0.00001
-        # mlat0 = np.min(latx) #may cause slice offset to mlatbase, an offset +-1
-        mlat1 = np.max(latk) + 1.5 / arc
-        mlat1 = mlat1 if mlat1 <= basey else basey - 0.00001
-        # O-3 / v0.5.5+ : read elevation for the planned cells via a
-        # touched-chunk gather instead of materialising the whole enclosing
-        # bbox. For a cross-180° line the bbox spans the full grid width even
-        # when the line is short, so the dense read both wasted memory and made
-        # the (removed) early bbox guard reject legitimate short transects with
-        # 413. The gather is byte-identical to ds_s1.values[idx] but bounded to
-        # the touched chunks, guarded by MAX_LINE_CHUNKS like the zonly sparse
-        # path. Small lines (bbox < LINE_SPARSE_MIN_CELLS) keep the cheaper
-        # dense read, which the legacy MAX_BBOX_CELLS_LINE guard still bounds.
-        # Use the unclamped max estimates (as the original early guard did) so
-        # the cell count is not distorted by the ±base clamping applied to
-        # mlon1/mlat1 for the dense slice below.
-        bbox_cells = (
-            (np.max(lonk) + 1.5 / arc - mlon0)
-            * (np.max(latk) + 1.5 / arc - mlat0)
-            * arc
-            * arc
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content=jsonable_encoder(
+                {"Error": "Check your input of lon/lat should be in equal length"}
+            ),
         )
-        global_lat = idx1[:, 0].astype(np.int64) + mlatbase
-        global_lon = idx1[:, 1].astype(np.int64) + mlonbase
-        xt1 = None
-        if subsetFlag and sample == 1 and bbox_cells >= config.LINE_SPARSE_MIN_CELLS:
-            touched, projected, (lat_chunk, lon_chunk) = _line_chunk_budget_global(
-                ds, global_lat, global_lon
-            )
-            if lat_chunk and lon_chunk:
-                if config.MAX_LINE_CHUNKS > 0 and touched > config.MAX_LINE_CHUNKS:
-                    raise BboxTooLarge(
-                        projected,
-                        config.MAX_LINE_CHUNKS * lat_chunk * lon_chunk,
-                        path="line",
-                        kind="line_chunks",
-                    )
-                xt1 = _read_cells_by_chunk(ds, global_lat, global_lon)
-        if xt1 is None:
-            if bbox_cells > config.MAX_BBOX_CELLS_LINE:
-                raise BboxTooLarge(
-                    bbox_cells,
-                    config.MAX_BBOX_CELLS_LINE,
-                    path="line",
-                    kind="bbox_cells",
-                )
-            mlon0x = ds["lon"][mlonbase].item()
-            mlat0x = ds["lat"][mlatbase].item()
-            ds_s1 = (
-                ds.sel(lon=slice(mlon0x, mlon1, sample), lat=slice(mlat0x, mlat1, sample))
-                if subsetFlag
-                else ds
-            )
-            xt1 = ds_s1["elevation"].values[tuple(idx1.T)]
-            ds_s1.close()
-        if stats_out is not None:
-            plan = plan_line_cells(loni, lati, arc, basex, basey)
-            touched_chunks, projected_cells = _line_chunk_budget(plan, ds)
-            _record_line_stats(
-                stats_out,
-                use_sparse=False,
-                plan=plan,
-                touched_chunks=touched_chunks,
-                projected_cells=projected_cells,
-                output_rows=plan.loc.shape[0],
-            )
 
-        # 202502 add truncated mode: Apply truncation if "truncate" mode is enabled
-        if "truncate" in modes:
-            loc1[:, 0] = np.round(loc1[:, 0], 5)
-            loc1[:, 1] = np.round(loc1[:, 1], 5)
+    is_line = "point" not in modes and len(loni) > 1
+    plan = (plan_line_cells if is_line else plan_points)(loni, lati, arc, basex, basey)
 
-        # Ensure ALL longitudes are in 0-360 range if "lon360" mode is set
-        if "lon360" in modes:
-            loc1[:, 0] = np.where(loc1[:, 0] < 0, loc1[:, 0] + 360, loc1[:, 0])    
+    # Read only the touched chunks when the bbox is large (v0.5.5 / O-3): the
+    # bbox of a line crossing 180° spans the whole grid width even when the
+    # line is short. Small requests keep the cheaper dense read.
+    xt1 = None
+    touched_chunks = projected_cells = 0
+    use_sparse = plan.guard_cells >= config.LINE_SPARSE_MIN_CELLS
+    if use_sparse or stats_out is not None:
+        touched_chunks, projected_cells = _line_chunk_budget(plan, ds)
+    if use_sparse:
+        if config.MAX_LINE_CHUNKS > 0 and touched_chunks > config.MAX_LINE_CHUNKS:
+            lat_chunk, lon_chunk = ds["elevation"].encoding["chunks"]
+            raise BboxTooLarge(
+                projected_cells,
+                config.MAX_LINE_CHUNKS * lat_chunk * lon_chunk,
+                path="line",
+                kind="line_chunks",
+            )
+        xt1 = _read_sparse_line_values(ds, plan)  # None without chunk metadata
+    use_sparse = xt1 is not None
+    if xt1 is None:
+        if plan.guard_cells > config.MAX_BBOX_CELLS_LINE:
+            raise BboxTooLarge(
+                plan.guard_cells,
+                config.MAX_BBOX_CELLS_LINE,
+                path="line",
+                kind="bbox_cells",
+            )
+        # Slices end at the last planned cell or beyond; idx is relative to
+        # (mlatbase, mlonbase).
+        subset = ds["elevation"].isel(
+            lat=slice(plan.mlatbase, plan.mlatbase + int(plan.idx[:, 0].max()) + 1),
+            lon=slice(plan.mlonbase, plan.mlonbase + int(plan.idx[:, 1].max()) + 1),
+        )
+        xt1 = subset.values[plan.idx[:, 0], plan.idx[:, 1]]
+    _record_line_stats(
+        stats_out,
+        use_sparse=use_sparse,
+        plan=plan,
+        touched_chunks=touched_chunks,
+        projected_cells=projected_cells,
+        output_rows=plan.loc.shape[0],
+    )
 
-        if format == "row" or format == "dataframe":
-            if not zonly:
-                df1 = pl.DataFrame(
-                    {
-                        "longitude": loc1[:, 0],  # .tolist(),
-                        "latitude": loc1[:, 1],  # .tolist(),
-                        "z": xt1,  # .tolist(),
-                        "distance": dis1,
-                    }
-                )
-            else:
-                df1 = pl.DataFrame(
-                    {"longitude": loc1[:, 0], "latitude": loc1[:, 1], "z": xt1}
-                )
+    # Distances first: truncate and lon360 change the output format only.
+    distance = None if zonly else _pairwise_km(plan.loc)
+    lon, lat = plan.loc[:, 0], plan.loc[:, 1]
+    if "truncate" in modes:
+        if len(loni) == 1:
+            # Python's round() is exact, np.round() is not: 121.123475 gives
+            # .12347 and .12348. Single points have always used the former.
+            lon, lat = (np.array([round(float(v[0]), 5)]) for v in (lon, lat))
         else:
-            if not zonly:
-                out = jsonable_encoder(
-                    {
-                        "longitude": loc1[:, 0].tolist(),
-                        "latitude": loc1[:, 1].tolist(),
-                        "z": xt1.tolist(),
-                        "distance": dis1.tolist(),
-                    }
-                )
-            else:
-                out = jsonable_encoder(
-                    {
-                        "longitude": loc1[:, 0].tolist(),
-                        "latitude": loc1[:, 1].tolist(),
-                        "z": xt1.tolist(),
-                    }
-                )
+            lon, lat = np.round(lon, 5), np.round(lat, 5)
+    if "lon360" in modes:
+        lon = np.where(lon < 0, lon + 360, lon)
 
-    if format == "dataframe":
-        return df1
-
-    if format == "row":
-        out = df1.to_dicts()  # by polars
-
-    return ORJSONResponse(content=out)
+    columns = {"longitude": lon, "latitude": lat, "z": xt1}
+    if not zonly:
+        columns["distance"] = distance
+    if "dataframe" in modes or "row" in modes:
+        df1 = pl.DataFrame(columns)
+        return df1 if "dataframe" in modes else ORJSONResponse(content=df1.to_dicts())
+    return ORJSONResponse(content={k: v.tolist() for k, v in columns.items()})

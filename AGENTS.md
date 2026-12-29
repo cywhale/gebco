@@ -18,7 +18,11 @@ gebco/
 ├── src/
 │   ├── config.py         # Module-global `ds` (xarray Dataset) + grid constants
 │   ├── zprofile.py       # Core elevation/distance lookup for point & line modes
-│   ├── polyhandler.py    # GeoJSON polygon handling (native Shapely 2 APIs)
+│   ├── polyhandler.py    # GeoJSON -> rows; polygon masks (native Shapely 2 APIs)
+│   ├── geojson_input.py  # Structure/value checks for inline input (v0.5.8)
+│   ├── lonframe.py       # Continuous longitude frame + topology for polygons (v0.5.8)
+│   ├── lonmath.py        # Longitude wrapping, tolerance, which way an edge goes (v0.5.8)
+│   ├── api_docs.py       # Texts of the OpenAPI document (imported into APIverse)
 │   └── xmeridian.py      # 180°/0° meridian crossing helpers
 ├── data/                 # Zarr stores (NOT committed, see "Data sources")
 ├── data_src/             # Source NetCDF files (NOT committed)
@@ -76,6 +80,12 @@ gebco/
 * **docs/v057-deployment-state-alignment** — merged into
   `gebco_2026_perf_v054` via PR #4 (`c96e5ea`). Docs and package metadata
   only; no runtime change and no redeploy.
+* **fix/v058-geometry-correctness** — v0.5.8 (geometry, longitude, sampling
+  and distance corrections), proposed to `main` by pull request. The package
+  version is 0.5.8, but this is **neither released, tagged nor deployed**; the
+  VMs run `865a794`. Decisions and known limits: gotchas 18–28 and
+  `specs/v0.5.8_geometry_correctness_plan.md`, which also has the deployment
+  checklist (purge cached `/gebco` responses after the switch).
 * **v0.5.7 is deployed but NOT tagged.** "Running in production", "merged"
   and "released" are three separate states here. The newest Git tag is
   `v0.5.5` (on `1cbbabc`); **neither v0.5.6 nor v0.5.7 is tagged**, and
@@ -321,7 +331,7 @@ production Zarr; the ice_surface variant is only useful for schema checks.
     * The sparse path originally applied only to `mode=zonly` line-like
       requests. **Post-bug-fix (2026-06-23, O-3): the distance/`truncate`
       (non-`zonly`) line path now shares the same touched-chunk read**
-      (`src/zprofile._read_cells_by_chunk` / `_line_chunk_budget_global`),
+      (since v0.5.8 one path for all modes: `_read_sparse_line_values`),
       so cross-180° lines are no longer over-materialised or prematurely
       `413`-ed. Lines with bbox ≥ `LINE_SPARSE_MIN_CELLS` read touched
       chunks (guarded by `MAX_LINE_CHUNKS`); smaller lines keep the dense
@@ -409,6 +419,99 @@ production Zarr; the ice_surface variant is only useful for schema checks.
     cross-180 line, not just cross-0, after touching the line walk.
     See `specs/bug_report_20260603.md`.
 
+18. **Polygons are never split at a meridian** (v0.5.8, unreleased).
+    `src/lonframe.continuous_polygon` puts the whole polygon, holes included,
+    in one frame starting in [-180, 180); `process_polygon_part` tests the
+    grid centres against it, adding 360 for the side east of 180°. Do not
+    reintroduce splitting or per-vertex wrapping: both lost pieces, filled
+    holes and could select the complement (P1–P3). Each side still has its
+    own sampling lattice, from its own bbox corner. Validity must be checked
+    in the continuous frame, never on wrapped coordinates.
+
+19. **Seam crossing means strictly opposite sides** (v0.5.8). A vertex on 0°
+    or ±180° does not cross anything. Crossing points are interpolated on the
+    crossing edge alone. `plan_line_cells` is the only cell walk; every mode
+    uses it. A run may consist of a single vertex.
+
+20. **`InvalidInput` is the only exception mapped to a generic 400**
+    (v0.5.8 G2). Raise it, with a message we wrote, for bad input. Do not
+    widen the handler to `ValueError` / `Exception`: that hides bugs and
+    leaks library text. For remote sources the handler replaces the message
+    with the fixed v0.5.7 body.
+
+21. **Test geometry against `tests/oracle.py`, not against an older
+    version.** Old and new agreeing proves nothing about location. Use the
+    `global_grid` fixture (every cell has its own z) and place shapes at an
+    ordinary longitude, 0° and 180°. The oracle accepts either neighbour of a
+    grid line, so spellings must also be compared with each other
+    (`tests/test_longitude_policy.py`).
+
+22. **Do not "fix" the rounding in `gridded_arcsec()`** (v0.5.8, owner
+    decision D5). For positions on a grid line (every 1/240°, which includes
+    common coordinates such as all multiples of 0.05°), float noise picks the
+    east / north cell in about 40 % of cases instead of the west / south one.
+    This is known and kept on purpose: both cells are equally near, and a
+    uniform rule would change z for more than half of the point queries at
+    0.1° positions. Changing it is a separate migration. Evidence is in the
+    spec.
+
+23. **Longitude policy lives in `src/lonmath.py`** (v0.5.8).
+    * Moving a longitude by 360° goes through `shift_lon` / `wrap_lon`, never
+      a bare `lon - 360`: rounding to 12 decimals restores the bits of the
+      signed spelling, which is what makes signed and 0–360 input agree.
+      Never round a longitude that is not moved.
+    * `TOL_DEG` (2e-12°) is only for "centre on a polygon edge" and "exactly
+      180°". It must not become a snapping distance.
+    * `lon_step` alone decides which way an edge goes, for lines and polygons.
+      It needs the numbers as written: **do not wrap before it**. Between the
+      0° and 180° meridians the spelling is the caller's intent (180 → 360 is
+      west, 180 → 0 is east); other edges of exactly 180° pass 180°. Decision
+      table: spec, D3.
+    * +180 is the last column, -180 the first (D4).
+    * With at most 12 decimals both spellings give the same bits. Known
+      exceptions to signed / unsigned equality: edges of exactly 180°, the
+      ±180 column, and longitudes with more decimals where a tie is decided:
+      a vertex or sampled position on a grid line, an edge of exactly 45°
+      (D5), or the lattice limit in gotcha 26. Accepted by the owner.
+
+24. **`distance` describes the rows returned** (v0.5.8): WGS84 km from the
+    previous row, first row 0, computed by `_pairwise_km` from the finished
+    coordinates before `truncate` / `lon360`. Never accumulate it inside the
+    walk, never bridge two components, never compute it for `zonly`. Use
+    `Geod.line_lengths`; `Geod.inv` on one-element arrays is deprecated.
+
+25. **OpenAPI texts are layered** (`src/api_docs.py`): APIverse searches
+    them, so keep info and parameters short; conventions go to the operation
+    description, status codes to the responses, details to README. Path,
+    `operationId` and parameters are public.
+
+26. **The origin of the polygon sampling lattice is a policy** (v0.5.8 round
+    3): on each side of 180° the first row / column whose centre is at most a
+    quarter cell before the bbox, with `TOL_DEG` so that a centre exactly on
+    that limit is always included. Dropping the tolerance looks harmless at
+    `sample=1` and shifts every returned cell at `sample=5`. D5 (gotcha 22)
+    is about single positions and does not apply here. Test with
+    `tests/test_sampling_lattice.py`, always with `sample` > 1. Where an edge
+    crosses 180° the limit is computed, so inputs of any precision can reach
+    it. Known limit (`xfail` there): more than 12 decimals, a steep edge and
+    a crossing exactly on the limit. Do not raise `TOL_DEG` to hide it.
+
+27. **Never verify answers as sets of coordinates.** That hides wrong z,
+    repeated rows, order, `lineid` and missing columns; an earlier version of
+    `verify_geometry_v058.py` passed such data. Use its `judge`, accept a
+    difference only where the request explains it, and give the judge a
+    negative test for every new exception. **Nor prepare the input for the
+    code under test**: the script once wrapped 0-360 longitudes itself, as
+    the v0.5.7 endpoint did, and so never showed the new answers. Send what a
+    client sends, and check against `/gebco` with `TestClient`. **A known
+    cause does not excuse the rest of the answer**: first check that both
+    answers are right on their own (`sampling_problems`), then name the cause.
+    Test a judge by corrupting every row, not one.
+
+28. **Temporaries must not grow with edges x lattice lines.** A valid polygon
+    can have thousands of edges that each span the bbox, and the cell cap does
+    not limit them. `centres_on_rings` walks edges in groups for this reason.
+
 ## How to add a new GEBCO release (recipe)
 
 Used for 2026; reuse for 2027+.
@@ -452,7 +555,23 @@ Used for 2026; reuse for 2027+.
 * `mode=row` returns records instead of column-per-key.
 * `mode=zonly` drops `distance`.
 * `mode=lon360` reports longitude in [0, 360].
-* `jsonsrc` accepts a URL or inline JSON of a `Polygon` / `FeatureCollection`.
+* `sample` applies to polygons only (default 5); lines and points use 1.
+* `jsonsrc` accepts inline `{"longitude": [...], "latitude": [...]}` or any
+  inline GeoJSON geometry / `Feature` / `FeatureCollection`. Remote URLs are
+  off by default (`GEBCO_JSONSRC_ALLOW_REMOTE`).
+* Longitude input: arrays and `lon`/`lat` are [-180, 180], or [0, 360] with
+  `lon360`; GeoJSON accepts [-360, 360] in any mode. Edges take the shorter
+  way around; for exactly 180° see gotcha 23.
+* `distance` is the WGS84 km from the previous row; first row 0, null for
+  polygons, absent with `zonly`.
+* Components of a `MultiPolygon` and features are independent: order and
+  `lineid` are kept, and overlapping parts repeat cells. No de-duplication.
+* A polygon cell is returned when its centre is strictly inside. Holes are
+  excluded. Unclosed rings are closed. Invalid topology is a 400.
+* Lines always carry `lineid` in GeoJSON mode; polygons only with
+  `mode=lineid`, except in a collection mixed with lines.
+* Errors are `{"Error": message}`: 400 invalid input, 413 over a size cap
+  (caps apply before `sample`). Remote-disabled has its own fixed 400 text.
 * `decode_cf=False` everywhere on read — z is raw int16 from the grid. Don't
   let xarray rescale or fillna; the production code assumes raw integers.
 
