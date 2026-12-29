@@ -361,21 +361,23 @@
 
 #### ver 0.5.7 S1 security: `jsonsrc` SSRF error-message oracle 20260922
 
-    -- STATUS (as of 2026-12-24): DEPLOYED to production, NOT tagged.
+    -- STATUS (as of the 2026-12-24 audit; since 2026-12-29 production runs
+       v0.5.8): DEPLOYED to production, not yet tagged.
        "Running in production", "merged to `main`" and "released" are
        three separate states — do not read any one of them as another.
        * running on VM34 + VM37 from branch `gebco_2026_perf_v054` at merge
          commit `865a794` (PR #3; PR #2 merged earlier as `05b77a4`),
          confirmed by a read-only audit on `2026-12-24` after the
          `2026-12-11` reboot of both VMs
-       * there is **no `v0.5.7` Git tag** (nor a `v0.5.6` one; the newest
-         tag in the repo is `v0.5.5`), and no GitHub release for either
+       * at that audit there was no `v0.5.7` or `v0.5.6` Git tag and no
+         GitHub release for either. Both were tagged later the same day, and
+         v0.5.7 was published as a release
        * `main` was still `1cb09e2` (the v0.5.2 line) at that audit, because
          PR #2 / PR #3 / PR #4 all targeted `gebco_2026_perf_v054`. The
          v0.5.3–v0.5.7 line reaches `main` through the separate
          `integration/v057-main` integration recorded at the end of this
-         file — a code-baseline change only. The deployed revision stays
-         `865a794` until someone actually deploys a newer one.
+         file — a code-baseline change only. The deployed revision stayed
+         `865a794` until the v0.5.8 deployment.
 
     -- Incident: `/gebco?jsonsrc=<url>` distinguished DNS failure,
        SSRF block and non-JSON upstream by error text, making it an
@@ -489,9 +491,9 @@
          the "Merged to `main`" row records the audit-time state as of
          `2026-12-24` and points at this integration.
     -- Merged into `main` on `2026-12-24` as `7a29412` (PR #5).
-    -- Deployment: NONE. Both VMs still serve `865a794`. That merge neither
-       deployed anything nor created a tag; whether to cut a `v0.5.7` tag
-       remains a deliberate human decision.
+    -- Deployment: NONE. Both VMs still served `865a794`. That merge neither
+       deployed anything nor created a tag; the `v0.5.7` tag followed as a
+       separate human decision.
     -- Verification (2026-12-24, local macOS, root uv env):
        `git diff --check` clean; `uv lock --check` clean (Resolved 91
        packages); `uv run --group dev pytest tests/` → 162 passed, 2
@@ -500,11 +502,20 @@
        out of scope: the runtime tree is byte-identical to the production
        branch already validated in `dev2026/TESTING.md`.
 
-#### ver 0.5.8 Geometry correctness at 0°/180°, polygon holes, inline input checks — UNRELEASED
+#### ver 0.5.8 Geometry correctness at 0°/180°, polygon holes, inline input checks
 
-    -- STATUS: UNRELEASED. Branch `fix/v058-geometry-correctness` from
-       `de5abd5`; not merged, tagged or deployed. Package version 0.5.8;
-       the OpenAPI version stays 1.1.0. Spec and owner decisions D1–D5:
+    -- Production deployment: 2026-12-29, VM37 and then VM34, from `main` at
+       `c18c6e9` (merge of PR #7, branch `fix/v058-geometry-correctness`).
+       Before that both ran v0.5.7 at `865a794`. Package version 0.5.8; the
+       OpenAPI version stays 1.1.0. No dependency changed.
+       * 15 of 15 checks passed on each VM, in an isolated process, directly
+         and through NGINX (Codex deployment verification).
+       * GEBCO responses cached before the switch were removed by the operator
+         (342 on VM37, 26 on VM34) and the 15 checks repeated. Other APIs in
+         the shared cache were not touched.
+       * Record: `dev2026/TESTING.md` Phase O. A tag and a GitHub release are
+         separate steps; `git tag` shows whether they have been done.
+       Spec and owner decisions D1–D5:
        `specs/v0.5.8_geometry_correctness_plan.md`. Verification:
        `dev2026/TESTING.md` Phases J to N.
 
@@ -599,3 +610,12 @@
        `plan_line_cells` for every mode; its own copy of the walk is gone.
        New: `src/lonmath.py`, `src/lonframe.py`, `src/geojson_input.py`,
        `src/api_docs.py`, `dev2026/scripts/verify_geometry_v058.py`.
+
+    -- MAINTENANCE (after the deployment; no change to the API, no redeploy)
+       * `scripts/purge_gebco_cache.py`: removes GEBCO responses older than a
+         given time from the shared NGINX cache. Dry run by default, fixed
+         hosts and directory, and `--apply` needs the public host name and the
+         right machine. Written after the cleanup above, which was done by
+         hand.
+       * `AGENTS.md`, `dev2026/README.md`: deployed state, deployment steps from
+         `main`, credential and cache invalidation policy.

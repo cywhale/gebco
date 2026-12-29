@@ -35,6 +35,8 @@ gebco/
 │   └── tests/            # pytest sanity checks
 ├── conf/                 # gunicorn/pm2 config
 ├── scripts/              # deployment/runtime helper scripts
+│   └── purge_gebco_cache.py  # remove old GEBCO responses from the shared NGINX
+│                             # cache of a VM; dry run by default
 ├── simu/                 # legacy experiment scripts (ignore unless asked)
 ├── pyproject.toml / uv.lock  # AUTHORITATIVE production dependency manifest.
 │                             # VM34 and VM37 both build their .venv with
@@ -49,31 +51,27 @@ gebco/
 
 ## Branch model
 
-* **main** — the stable code baseline. Through `1cb09e2` it carried the
-  v0.5.2 line only (GEBCO_2026 rollout + deployment hardening + metadata
-  cleanup). **It now carries the full v0.5.3–v0.5.7 line**, integrated via
-  PR #5 (`integration/v057-main`, fast-forwarded from `gebco_2026_perf_v054`
-  at `c96e5ea`) and merged on `2026-12-24` as `7a29412`. Its tracked tree
-  differs from the production branch's only in the three docs that record
-  current state. **`main` is a code baseline, not a deployment pointer**:
-  that merge deployed nothing, and the VMs keep serving whatever "Current
-  deploy reality" records. For performance comparisons against the
-  pre-v0.5.4 code, **check out the revision `1cb09e2` explicitly** — e.g.
-  `git worktree add --detach <path> 1cb09e2`. Do not rely on the
-  `gebco_main_bench` worktree to be that baseline: it has the `main`
-  *branch* checked out, not a pinned commit, so any `git pull` or
-  fast-forward there silently moves it off `1cb09e2`.
+* **main** — the stable code baseline and, since v0.5.8 (`2026-12-29`), **the
+  branch both VMs are deployed from**. It took in v0.5.3–v0.5.7 through PR #5
+  (`7a29412`) and v0.5.8 through PR #7 (`c18c6e9`).
+  **Three things can differ; never infer one from another:** the deployed
+  commit ("Current deploy reality"), the head of `main` (documents and tools
+  may be merged without a deployment), and the newest release tag (`git tag`).
+  For performance comparisons against the pre-v0.5.4 code, **check out the
+  revision `1cb09e2` explicitly** — e.g. `git worktree add --detach <path>
+  1cb09e2`. Do not rely on the `gebco_main_bench` worktree to be that
+  baseline: it has the `main` *branch* checked out, not a pinned commit, so
+  any `git pull` or fast-forward there silently moves it off `1cb09e2`.
 * **gebco_2026_api** — historical upgrade branch used to develop and stage the
   GEBCO_2026 rollout before merge. Keep it until at least one full GEBCO
   release cycle because it captures the conversion/review history in a linear
   branch.
-* **gebco_2026_perf_v054** — the production branch on both public VMs. The
-  VMs serve `865a794`, as audited on `2026-12-24`; the branch head has since
-  advanced to `c96e5ea` (PR #4 — docs and package metadata only, **not
-  redeployed**). Contains v0.5.4 polygon performance hardening, v0.5.5 line /
-  MultiLineString sparse-read redesign, the v0.5.6 cross-180 fix, and the
-  v0.5.7 S1 `jsonsrc` SSRF error-oracle remediation (PR #2 merged as
-  `05b77a4`, PR #3 as `865a794`).
+* **gebco_2026_perf_v054** — the production branch until `2026-12-29`; the VMs
+  ran it at `865a794` (v0.5.7). Now history and the rollback reference, not a
+  deployment source. Contains v0.5.4 polygon performance hardening, v0.5.5
+  line / MultiLineString sparse-read redesign, the v0.5.6 cross-180 fix, and
+  the v0.5.7 S1 `jsonsrc` SSRF error-oracle remediation (PR #2 merged as
+  `05b77a4`, PR #3 as `865a794`). Its head `c96e5ea` was never deployed.
 * **security/jsonsrc-error-oracle-20260922** — merged into
   `gebco_2026_perf_v054` via PR #2 and PR #3; its work is live. Kept as
   review history, not as a deployment source.
@@ -81,18 +79,14 @@ gebco/
   `gebco_2026_perf_v054` via PR #4 (`c96e5ea`). Docs and package metadata
   only; no runtime change and no redeploy.
 * **fix/v058-geometry-correctness** — v0.5.8 (geometry, longitude, sampling
-  and distance corrections), proposed to `main` by pull request. The package
-  version is 0.5.8, but this is **neither released, tagged nor deployed**; the
-  VMs run `865a794`. Decisions and known limits: gotchas 18–28 and
-  `specs/v0.5.8_geometry_correctness_plan.md`, which also has the deployment
-  checklist (purge cached `/gebco` responses after the switch).
-* **v0.5.7 is deployed but NOT tagged.** "Running in production", "merged"
-  and "released" are three separate states here. The newest Git tag is
-  `v0.5.5` (on `1cbbabc`); **neither v0.5.6 nor v0.5.7 is tagged**, and
-  there is no GitHub release for either — so tags are not a reliable index
-  of what is deployed. Use this section and "Current deploy reality"
-  instead. Whether to cut a `v0.5.7` tag after the `main` integration lands
-  is a deliberate human decision, not something an agent should do.
+  and distance corrections), merged into `main` via PR #7 and deployed.
+  Decisions and known limits: gotchas 18–28 and
+  `specs/v0.5.8_geometry_correctness_plan.md`.
+* **Tags and releases.** `v0.5.5` (`1cbbabc`), `v0.5.6` (`a5d2a97`) and
+  `v0.5.7` (`de5abd5`) are tagged; v0.5.7 also has a GitHub release. Tags mark
+  reviewed code, not deployments: `v0.5.7` is on `main`, while the VMs ran the
+  same runtime as `865a794`. Tagging and publishing are the owner's decision,
+  not something an agent should do unasked.
 * Historical: `dev/` keeps the 2022→2023 Jupyter record as-is. Don't port it
   forward; mirror the pattern in `dev2026/` (new dir per data-version bump).
 
@@ -357,8 +351,8 @@ production Zarr; the ice_surface variant is only useful for schema checks.
     * Verified deploy result on both public VMs (`api.odb`, `ecodata`) at
       `ad4179c`: the former near-cap `Q8` diagonal transect now returns
       `200` on both loopback and public endpoints rather than the
-      v0.5.4-era premature `413`. (`ad4179c` was the v0.5.5-era revision;
-      production is now `865a794` — see "Current deploy reality".)
+      v0.5.4-era premature `413`. (`ad4179c` was the v0.5.5-era revision; for
+      the present one see "Current deploy reality".)
 
 13. **mode tokens are now a set, not a substring search** (v0.5.3 H4).
     `src/modes.py` exposes `parse_modes(mode_str) -> frozenset[str]` and
@@ -419,7 +413,7 @@ production Zarr; the ice_surface variant is only useful for schema checks.
     cross-180 line, not just cross-0, after touching the line walk.
     See `specs/bug_report_20260603.md`.
 
-18. **Polygons are never split at a meridian** (v0.5.8, unreleased).
+18. **Polygons are never split at a meridian** (v0.5.8).
     `src/lonframe.continuous_polygon` puts the whole polygon, holes included,
     in one frame starting in [-180, 180); `process_polygon_part` tests the
     grid centres against it, adding 360 for the side east of 180°. Do not
@@ -575,32 +569,37 @@ Used for 2026; reuse for 2027+.
 * `decode_cf=False` everywhere on read — z is raw int16 from the grid. Don't
   let xarray rescale or fillna; the production code assumes raw integers.
 
-## Current deploy reality (VM34 + VM37, audited 2026-12-24)
+## Current deploy reality (VM34 + VM37, deployed 2026-12-29)
 
-Both GEBCO API VMs are currently served from (VM37 is public; VM34 is
-restricted by its NGINX allowlist):
+v0.5.8 is in production on both VMs. Source: Codex deployment verification over
+SSH, and the operator's confirmation of the cache cleanup. Full record:
+`dev2026/TESTING.md`, Phase O.
 
+| | VM37 | VM34 |
+|---|---|---|
+| Host | `api.odb.ntu.edu.tw` | `ecodata.odb.ntu.edu.tw` |
+| Access | public | restricted by its NGINX allowlist |
+| Branch and commit | `main`, `c18c6e9` | `main`, `c18c6e9` |
+| Python / Polars / Shapely | 3.11.14 / 1.26.0 / 2.0.7 | 3.11.15 / 1.26.0 / 2.0.7 |
+| Before (rollback reference) | `gebco_2026_perf_v054`, `865a794` | the same |
+
+* **`c18c6e9` remains the deployed revision until someone deploys a newer
+  one.** Later commits on `main` that change only documents or tools need no
+  deployment.
+* evidence for the revision: repo `HEAD`, the live process cwd/executable and
+  API behaviour, not `pm2 describe` (see the PM2 caveat below).
 * checkout: `/home/odbadmin/python/gebco`
-* branch: `gebco_2026_perf_v054`
-* revision: `865a794` — v0.5.7 S1 `jsonsrc` SSRF error-oracle remediation
-  (PR #3 merge; PR #2 merged earlier as `05b77a4`). Verified on both VMs by
-  a read-only audit on `2026-12-24`, from repo `HEAD`, the live process
-  cwd/executable, and API behaviour. **Treat those three as the evidence**,
-  not `pm2 describe` revision metadata (see the PM2 caveat below).
-  Git history has since moved past this revision without a redeploy: PR #4
-  (`c96e5ea`) and the `main` integration built on it are docs and package
-  metadata only. **`865a794` remains the deployed revision until someone
-  deploys a newer one.**
-* last reboot: both VMs rebooted `2026-12-11`; the `2026-12-24` audit is a
-  post-reboot check that the service came back on the intended revision.
-* runtime: root `.venv` built by `uv sync --python 3.11`; Python 3.11,
-  Polars 1.26.0
+* last known reboot: `2026-12-11`, both VMs.
+* runtime: root `.venv` built by `uv sync --python 3.11`, two Gunicorn
+  workers on `127.0.0.1:8013` (HTTPS). The v0.5.8 deployment kept the existing
+  `.venv`, because no dependency had changed; see `dev2026/README.md` for when
+  that is allowed.
 * polygon dependency: installed post-sync via
   `./scripts/install_polars_variant.sh auto`
 * process manager: `pm2`
 * launcher: `conf/ecosystem.config.js` using `/bin/bash -lc` to invoke
   `./.venv/bin/gunicorn ... --keyfile conf/privkey.pem --certfile conf/fullchain.pem`
-* env:
+* env (audited `2026-12-24`):
   * VM37 (`api.odb`): `API_SERVERS=https://api.odb.ntu.edu.tw`
   * VM34 (`ecodata`): `API_SERVERS=https://ecodata.odb.ntu.edu.tw`
   * both: `API_VERSION=1.1.0`, `GEBCO_LOG_SAMPLE_RATE=0`
@@ -621,7 +620,7 @@ Expected signals for the current deployment:
 
 * `exec cwd` points at `/home/odbadmin/python/gebco`
 * `script args` contains `./.venv/bin/gunicorn`
-* `branch` is `gebco_2026_perf_v054`
+* `branch` is `main`
 * point smoke:
   `curl -sk --get 'https://127.0.0.1:8013/gebco' --data-urlencode 'lon=122.36' --data-urlencode 'lat=25.02' --data-urlencode 'mode=point'`
   returns `z=-1173`
@@ -640,6 +639,9 @@ The read-only audit on `2026-12-24` confirmed, from outside, on both VMs:
   `{"Error":"remote jsonsrc is disabled (GEBCO_JSONSRC_ALLOW_REMOTE=false)"}`
 * point query → HTTP `200`, `z=-1173`
 
+Both were checked again when v0.5.8 was deployed (`2026-12-29`), VM34 through
+its own NGINX.
+
 **Inline JSON and GeoJSON are unaffected by this switch** — they never touch
 the URL path. Inline JSON and a small Polygon were both exercised on the
 deployment day, `2026-09-22` (the PM2 deployment records show VM37 started at
@@ -652,11 +654,11 @@ oracle.
 
 ### VM34 PM2 metadata caveat (maintenance only — do not "fix" it)
 
-On VM34, `pm2 describe gebco` reports a stale `revision` of `ad4179c`. The
-repo `HEAD`, the running process cwd/executable and the API behaviour all
-agree on `865a794`; the metadata is simply not refreshed. VM34 also runs PM2
-daemon `6.0.14` against a local CLI `5.3.0` and has shown a
-"process list unsynchronized" warning.
+On VM34, `pm2 describe gebco` can report a stale `revision`: at the
+`2026-12-24` audit it showed `ad4179c` while `865a794` was running. What it
+shows now was not recorded. VM34 also runs PM2 daemon `6.0.14` against a local
+CLI `5.3.0` (unchanged by the v0.5.8 deployment) and has shown a "process list
+unsynchronized" warning.
 
 **Do not run `pm2 update` or `pm2 save` to tidy this.** Both would restart or
 rewrite the saved process list on a live public VM. This is recorded as a
@@ -682,9 +684,38 @@ interpreter manager.
 
 **Unused historical staging directories.** VM37 still has untracked
 `.stage_v051/` and `.stage_v054/`; VM34 still has `.stage_v055/`. The
-`2026-12-24` audit confirmed none of them is the serving cwd — both VMs run
-from the repo root. They are historical leftovers, **not** in use and **not**
+`2026-12-24` audit confirmed none of them is the serving cwd, and v0.5.8 was
+deployed from the repo root on both VMs. They are historical leftovers, **not** in use and **not**
 scheduled for deletion by this work; leave them in place.
+
+### Authentication and credentials
+
+* Log in with SSH keys, through the aliases `ssh vm37` and `ssh vm34`.
+* Never store an SSH or sudo password in the repository, `.env.setup`, a
+  script or a document. Never pass one on a command line or in the
+  environment, and do not use `expect` or `sshpass`.
+* Where sudo is needed, an authorised person types the password in a terminal.
+  An agent prepares the command and stops there.
+* `**/admin` stays in `.gitignore`. Do not read credential files, and do not
+  ask for them.
+
+### Cache invalidation after a deployment
+
+NGINX caches successful `/gebco` responses for 10 days, in a directory
+(`/tmp/nginx-api-cache`) that **other APIs share**. The key is
+`$http_host$request_uri`.
+
+* When cell selection, sampling or distances change, old responses are wrong
+  even though the dataset is the same. Invalidate them as part of the
+  deployment, for exactly the same URLs that clients used before.
+* `Cache-Control: no-cache` refreshes one URL. A `BYPASS` says nothing about
+  other cached queries.
+* A `HIT` does not say how old an answer is. Compare the content.
+* Never empty the directory. Remove only GEBCO responses older than the
+  switch, with `scripts/purge_gebco_cache.py` (usage: `dev2026/README.md`,
+  "Purge old GEBCO responses"). It touches nothing it cannot identify; keep it
+  that way: no `--all`, no option for the directory or the host.
+* After a rollback, purge again: the cache then holds the newer answers.
 
 ## Where to ask "what did the last agent do?"
 

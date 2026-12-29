@@ -33,10 +33,10 @@ dev2026/
 │   │                              #   line tests (full resolution, no sample=5;
 │   │                              #   polars-free, runnable in lean envs)
 │   ├── verify_polyhandler_endpoint.py
-│   └── verify_geometry_v058.py
-│                                  # polygon ENDPOINT regression — calls the
-│                                  #   real src.polyhandler.polyhandler() with
-│                                  #   sample=5
+│   │                              # polygon ENDPOINT regression — calls the
+│   │                              #   real src.polyhandler.polyhandler() with
+│   │                              #   sample=5
+│   └── verify_geometry_v058.py    # geometry against an older revision (7b)
 └── tests/
     └── test_zarr.py               # pytest sanity checks (skip if no Zarr yet)
 ```
@@ -243,6 +243,9 @@ T1 2304 rows P95=155 m / T4 1152 rows P95=195 m.
 > meaningful consistency signal.
 >
 > **Shapely 2 in production code.** `src/polyhandler.py` now uses native
+> Shapely 2 APIs, so polygon endpoint regression in (b) no longer depends on
+> a `pygeos` shim. Keep production dependencies aligned with that design:
+> `pygeos` should stay out of the runtime env.
 
 ### 7b. Geometry and compatibility against an older revision
 
@@ -276,9 +279,6 @@ endpoint A/B smoke** between `api.odb.ntu.edu.tw` and
 `ecodata.odb.ntu.edu.tw`. It keeps payloads intentionally small and
 focuses on the cases that exercise H2 / H3 / H9 / W2-B / v0.5.5 line
 sparse-read behaviour most directly.
-> Shapely 2 APIs, so polygon endpoint regression in (b) no longer depends on
-> a `pygeos` shim. Keep production dependencies aligned with that design:
-> `pygeos` should stay out of the runtime env.
 
 ## What stays out of scope (intentionally)
 
@@ -298,7 +298,103 @@ sparse-read behaviour most directly.
 
 ## Production deployment notes
 
-The production deployment path is now:
+The production source is **`main` after the merge**, deployed to VM37 first,
+verified, then to VM34. `../AGENTS.md` -> "Current deploy reality" records what
+is deployed; `TESTING.md` Phase O is a complete example.
+
+### Deployment steps
+
+On each VM, in the checkout `~/python/gebco`:
+
+1. **Prepare.** `git fetch origin`; note the present commit (`git rev-parse
+   HEAD`) as the rollback reference; confirm the target commit was reviewed.
+2. **Dependencies.** Compare the running with the target revision:
+
+   ```bash
+   git diff HEAD <target> -- pyproject.toml uv.lock
+   ```
+
+   Only if nothing but the version of `gebco-api` itself differs may the
+   existing `.venv` be kept. Otherwise synchronise it as described under
+   "Build the environment" below.
+3. **Try it beside production.** Export the target with `git archive` to a
+   temporary directory and run it with the root `.venv`, the VM's settings and
+   the production Zarr store on `127.0.0.1:18013`. Check it, then stop only
+   this process and remove only this directory.
+4. **Switch.** Bring `main` to the target with `git merge --ff-only <target>`,
+   and restart only the PM2 application `gebco`. Other applications run under
+   the same PM2. Do not run `pm2 update` or `pm2 save`.
+5. **Verify** the commit (`git rev-parse HEAD`), the running process (cwd
+   `~/python/gebco`, executable `./.venv/bin/gunicorn`) and the answers, first
+   on `https://127.0.0.1:8013`, then through NGINX. Note the time at which the
+   new version was confirmed.
+6. **Purge old responses** if answers changed; see below. Verify again.
+
+To roll back, check out the commit noted in step 1, compare dependencies the
+same way, restart `gebco`, verify, and purge again.
+
+### Purge old GEBCO responses
+
+NGINX keeps answers for 10 days in a directory shared with other APIs.
+`../scripts/purge_gebco_cache.py` removes only those of GEBCO on this VM's
+host, written before `--before`: the time noted in step 5, **per VM**, always
+with its offset. If in doubt take a later time; a new answer that is removed is
+only fetched again. Start with a dry run, the default:
+
+```bash
+sudo -u nginx /usr/bin/python3 -I -B - \
+  --target vm37 \
+  --before '<time>' \
+  < scripts/purge_gebco_cache.py
+```
+
+The script comes through standard input, because the user `nginx`, who owns the
+cache, usually cannot read the checkout. Do not loosen permissions for this.
+sudo asks for the password in the terminal; a person types it.
+
+Check the numbers. `Unreadable or unrecognised` should be 0. Then remove:
+
+```bash
+sudo -u nginx /usr/bin/python3 -I -B - \
+  --target vm37 \
+  --before '<time>' \
+  --apply --confirm-host api.odb.ntu.edu.tw \
+  < scripts/purge_gebco_cache.py
+```
+
+On VM34 use `--target vm34` and `--confirm-host ecodata.odb.ntu.edu.tw`. If the
+checkout does not contain the script yet, use it without moving the deployed
+commit:
+
+```bash
+git show origin/main:scripts/purge_gebco_cache.py | sudo -u nginx /usr/bin/python3 -I -B - \
+  --target vm34 --before '<time>'
+```
+
+To verify, repeat the dry run, which should find 0 candidates, and compare the
+content of a few answers through NGINX. A `HIT` alone proves nothing.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | the whole cache was scanned |
+| 1 | a file system error: incomplete, old answers may remain |
+| 2 | wrong arguments, or `--apply` on the wrong machine |
+| 3 | finished, but files were kept that had changed or were not recognised |
+
+Limits:
+
+* It relies on `levels=1:2`, the key `$http_host$request_uri` and cache format
+  version 5 (NGINX 1.11.10 and later, 64-bit). With another format it keeps
+  the files and reports status 3. With another key it finds no candidates: a
+  first dry run that finds nothing after a busy day is suspicious.
+* Between the last check of a file and its removal NGINX may replace it. Then
+  a new answer is lost and fetched again; other APIs are not affected.
+* Unusual spellings of an address (another port, `//gebco`, `/%67ebco`) are
+  kept, and only requests with the same spelling would get them.
+* With `proxy_cache_revalidate on`, NGINX renews the time of an old answer. If
+  that is ever enabled, a cutoff by time is not enough.
+
+### Build the environment
 
 ```bash
 cd ..
@@ -418,12 +514,11 @@ For the current production runtime, expect:
 
 * `exec cwd` under `~/python/gebco`
 * `script args` containing `./.venv/bin/gunicorn`
-* `branch = gebco_2026_perf_v054`
+* `branch = main`
 
-> **Do not trust the `revision` field.** On VM34 `pm2 describe` still reports
-> `ad4179c` while the repo, the running process and the API all agree on
-> `865a794` (audited `2026-12-24`). Verify the revision from repo `HEAD` plus
-> the process cwd/executable plus API behaviour instead. VM34 also runs PM2
+> **Do not trust the `revision` field.** At the `2026-12-24` audit of VM34 it
+> still showed `ad4179c` while `865a794` was running. Verify the revision from repo
+> `HEAD` plus the process cwd/executable plus API behaviour instead. VM34 also runs PM2
 > daemon `6.0.14` against CLI `5.3.0` and may print a "process list
 > unsynchronized" warning; do **not** run `pm2 update` or `pm2 save` to clear
 > it on a live VM. `AGENTS.md` -> "Current deploy reality" is the authority

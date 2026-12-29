@@ -982,7 +982,7 @@ uv run --group dev pytest tests/ -q
 > **Historical record of the v0.5.5 rollout (`2026-05-26` → `2026-05-31`).**
 > "now", "current" and "final deployed state" below describe the state at
 > that time, not today. Production has since moved on through v0.5.6 and
-> v0.5.7 and is at `865a794` as audited on `2026-12-24`; `AGENTS.md` ->
+> v0.5.7 (`865a794`) to v0.5.8 (Phase O); `AGENTS.md` ->
 > "Current deploy reality" is the authority for the deployed state. The
 > measurements and revisions here are left exactly as recorded.
 
@@ -1136,6 +1136,10 @@ This is an intentionally asymmetric policy and should be revisited after the
 frontend adds explicit `413` handling.
 
 ---
+
+> **Phases J–N are the verification of v0.5.8 before its release.**
+> "UNRELEASED" and "not run" describe the time of each phase, and the numbers
+> are left as recorded. v0.5.8 was deployed later the same day: see Phase O.
 
 ## Phase J — v0.5.8 geometry correctness, Round 1 (2026-12-29, UNRELEASED)
 
@@ -1491,3 +1495,120 @@ its 53 tests fail with the Round 3.1 script.
   --check` for both projects, `git diff --check`: OK.
 * Not run: new benchmarks, API against NetCDF, VM or production requests,
   multi-worker load, import into APIverse.
+
+---
+
+## Phase O — v0.5.8 production deployment and verification
+
+`2026-12-29`, times in Asia/Taipei (UTC+8). O1–O3 were carried out and reported
+by Codex over SSH; the cache removal in O4 was run and confirmed by the
+operator. This file only records them. O5 is about a tool written afterwards.
+
+### O1. Deployment
+
+| | VM37 | VM34 |
+|---|---|---|
+| Host | `api.odb.ntu.edu.tw` | `ecodata.odb.ntu.edu.tw` |
+| Access | public | NGINX allowlist |
+| Before (**rollback reference**) | `gebco_2026_perf_v054`, `865a794` | the same |
+| After | `main`, `c18c6e9` (merge of PR #7) | the same |
+| Python | 3.11.14 | 3.11.15 |
+| Polars / Shapely | 1.26.0 / 2.0.7 | 1.26.0 / 2.0.7 |
+| PM2 process `gebco` | online, 2 workers, no unexpected restart | the same |
+
+The tree of `c18c6e9` is the tree of the reviewed PR head `484818c`. Steps, VM37
+first and VM34 only after VM37 was verified:
+
+1. Compared dependencies: only the version of the project itself differs
+   between `865a794` and `c18c6e9`. `uv sync` was therefore **not** run and the
+   existing `.venv` kept. This is an exception, not the rule.
+2. Exported the target commit with `git archive` to a temporary directory and
+   ran it with two workers on `127.0.0.1:18013`, using the existing `.venv`,
+   settings and Zarr store. Checked it (O2), then stopped and removed it.
+3. Fast-forwarded `main` in the checkout to `c18c6e9`; restarted only `gebco`.
+4. Checked Gunicorn on `127.0.0.1:8013`, then NGINX, then the cache.
+
+`pm2 update` and `pm2 save` were not run. NGINX was not reconfigured or
+restarted.
+
+### O2. Checks
+
+15 of 15 passed on each VM in the isolated process, on Gunicorn directly and
+through NGINX: 12 answers with HTTP 200, 2 with 400, 1 with 413.
+
+| Case | Verified result |
+|---|---|
+| OpenAPI | version 1.1.0, host of the VM, `operationId`, geometry texts, 413 |
+| point 122.36, 25.02 | z = -1173 |
+| line `359.8,0.9` (0–360) | 266 rows, first z = 858 |
+| the same line, signed | same z sequence |
+| 179 to -180 | short line, not around the globe |
+| 179 to 180 | short line |
+| 180 to -179.95, latitude 9.002 | 14 rows |
+| -0.05 to 0.05, latitude 9.002 | 11.11027556 km in total |
+| GeoJSON LineString, 0–360 | same as signed |
+| inline longitude / latitude arrays | z = -1173 |
+| polygon across 180° with a hole | 432 cells |
+| polygon on a critical sampling limit | 56 cells |
+| self-intersecting polygon | HTTP 400 |
+| polygon over the cap | HTTP 413, `kind=polygon_cells` |
+| remote `jsonsrc` URL | HTTP 400, remote retrieval disabled |
+
+Apart from OpenAPI, whose host differs, the 14 answers have the same canonical
+JSON digest on both VMs.
+
+### O3. From where
+
+VM37 was also checked from a Mac through the public host. VM34 was checked on
+the VM itself, through its NGINX with the real host name and SNI; its allowlist
+was not changed and it was **not** tested from the public network.
+
+### O4. Old responses in the NGINX cache
+
+The deployment checks were first refreshed with `Cache-Control: no-cache`; the
+12 answers with HTTP 200 were then a `HIT` with the new content. After that the
+operator removed all GEBCO responses older than the switch:
+
+| | VM37 | VM34 |
+|---|---|---|
+| Cutoff | 2026-12-29T14:13:37+08:00 | 2026-12-29T14:29:51+08:00 |
+| Old GEBCO files removed | 342 | 26 |
+| New GEBCO files kept | 20 | 14 |
+| Skipped | 0 | 0 |
+| Checks repeated afterwards | 15 of 15 | 15 of 15 |
+
+The numbers are a record of that day, not values to expect again. Passwords
+were typed by the operator in a terminal and are not stored anywhere in this
+project; logins use SSH keys.
+
+### O5. The cache tool (written after the deployment, not used in it)
+
+`scripts/purge_gebco_cache.py` makes O4 repeatable. It has **not** been run on
+a VM.
+
+```bash
+uv run --frozen --group dev pytest tests/test_purge_gebco_cache.py
+uv run --frozen --group dev pytest tests/
+```
+
+102 and 1,609 passed; 2 xfailed (known, Phase M) and 2 known FastAPI warnings.
+The other 1,507 are the tests of Phase N, unchanged. All cache tests use
+synthetic files in a temporary directory: dry run, confirmation, machine and
+time checks, other hosts and paths, misleading or damaged headers, links and
+special files, files that change or vanish, permission failures, a second run,
+and the script on standard input. No query is printed.
+
+* The file layout was taken from the NGINX source (`ngx_http_cache.h` in
+  1.14.1, 1.20.1, 1.26.2 and master, all format version 5) and the offsets
+  confirmed by compiling the structure. It was **not** tested on files written
+  by a real NGINX; the first dry run on a VM will show that.
+* 28 safety rules in the script were broken one at a time: the tests caught 25.
+  The other 3 have a second check behind them (`O_NONBLOCK` after a file type
+  check, a lower limit of the key length, the name of the first directory
+  level).
+* It also ran on Python 3.9 of macOS.
+
+### O6. Not done
+
+Import into APIverse, load tests with several workers in production, tests with
+real client applications, VM34 from the public network.
