@@ -614,7 +614,7 @@
     -- MAINTENANCE (after the deployment; no change to the API, no redeploy)
        * `scripts/purge_gebco_cache.py`: removes GEBCO responses older than a
          given time from the shared NGINX cache. Dry run by default, fixed
-         hosts and directory, and `--apply` needs the public host name and the
+         hosts, endpoints and directory, and `--apply` needs the public host name and the
          right machine. Written after the cleanup above, which was done by
          hand.
        * `AGENTS.md`, `dev2026/README.md`: deployed state, deployment steps from

@@ -715,6 +715,9 @@ NGINX caches successful `/gebco` responses for 10 days, in a directory
   switch, with `scripts/purge_gebco_cache.py` (usage: `dev2026/README.md`,
   "Purge old GEBCO responses"). It touches nothing it cannot identify; keep it
   that way: no `--all`, no option for the directory or the host.
+* The tool accepts a fixed list of endpoints, never a prefix. The cache key is
+  the address before NGINX normalises it, so `/gebco/../argo` belongs to
+  another API. **A new endpoint must be added to `PATHS` in the tool.**
 * After a rollback, purge again: the cache then holds the newer answers.
 
 ## Where to ask "what did the last agent do?"

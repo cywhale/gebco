@@ -4,8 +4,8 @@
 The cache directory also holds the responses of other APIs, so it must never
 be emptied as a whole. This removes only files that are
 
-* a response for ``https://<GEBCO host of the target>/gebco``, ``/gebco?...``
-  or ``/gebco/...``, as recorded in the cache key NGINX wrote in the file, and
+* a response of the GEBCO host of the target for one of the paths in ``PATHS``,
+  with any query, as recorded in the cache key NGINX wrote in the file, and
 * last written before ``--before``, the time the new version was confirmed to
   serve on that VM.
 
@@ -41,6 +41,12 @@ TARGETS = {  # name: (GEBCO host, host name of the VM)
     "vm34": ("ecodata.odb.ntu.edu.tw", "odb34"),
 }
 
+# The endpoints of the API, written exactly like this. Do not turn this into a
+# prefix or a pattern: the key holds the address as the client sent it, but
+# NGINX chooses the API after normalising it, so `/gebco/../argo` is a response
+# of another API. A new endpoint must be added here.
+PATHS = (b"/gebco", b"/gebco/", b"/gebco/swagger", b"/gebco/openapi.json")
+
 # ngx_http_file_cache_header_t, version 5 (NGINX 1.11.10 and later), 64-bit
 # little endian: the version, then crc32 and header_start, then the variant.
 # After it come "\nKEY: ", the key and "\n", which ends at header_start.
@@ -58,7 +64,7 @@ COUNTERS = (
     ("candidates", "Candidate old GEBCO files"),
     ("candidate_bytes", "Candidate size"),
     ("kept_new", "Kept new GEBCO files"),
-    ("kept_other", "Kept files of other APIs"),
+    ("kept_other", "Kept files of other addresses"),
     ("removed", "Removed"),
     ("disappeared", "Disappeared during the scan"),
     ("changed", "Skipped changed files"),
@@ -79,9 +85,13 @@ def parse_cutoff(text, now):
     return cutoff
 
 
-def key_pattern(host):
-    """Matches `$http_host$request_uri` for the GEBCO API on this host only."""
-    return re.compile(rb"(?i:" + re.escape(host.encode()) + rb")(?::443)?/gebco(?:[?/]|\Z)")
+def is_gebco(key, host):
+    """Whether `$http_host$request_uri` is certainly the GEBCO API on this host.
+
+    The query, after the first "?", takes no part in choosing the API."""
+    address = key.partition(b"?")[0]
+    name, slash, rest = address.partition(b"/")
+    return name.lower() in (host.encode(), host.encode() + b":443") and slash + rest in PATHS
 
 
 def read_key(fd, name):
@@ -125,7 +135,7 @@ def open_directory(name, parent=None):
     return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
 
 
-def handle_file(directory, name, pattern, cutoff_ns, apply, count):
+def handle_file(directory, name, host, cutoff_ns, apply, count):
     info = os.stat(name, dir_fd=directory, follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         count["unrecognised"] += 1
@@ -141,7 +151,7 @@ def handle_file(directory, name, pattern, cutoff_ns, apply, count):
 
     if key is None:
         count["unrecognised"] += 1
-    elif not pattern.match(key):
+    elif not is_gebco(key, host):
         count["kept_other"] += 1
     elif info.st_mtime_ns >= cutoff_ns:
         count["kept_new"] += 1
@@ -162,7 +172,6 @@ def handle_file(directory, name, pattern, cutoff_ns, apply, count):
 def scan(root, host, cutoff_ns, apply, report=None):
     """Go through root/<1 hex>/<2 hex>/<32 hex> without following links."""
     count = {name: 0 for name, _ in COUNTERS}
-    pattern = key_pattern(host)
 
     def guarded(action, *where):
         try:
@@ -202,7 +211,7 @@ def scan(root, host, cutoff_ns, apply, report=None):
     def bottom(fd, one, two):
         for name in sorted(os.listdir(fd)):
             if CACHE_FILE.match(name) and name.endswith(two + one):
-                guarded(lambda: handle_file(fd, name, pattern, cutoff_ns, apply, count), one, two, name)
+                guarded(lambda: handle_file(fd, name, host, cutoff_ns, apply, count), one, two, name)
             elif not TEMPORARY.match(name):
                 count["unrecognised"] += 1
 

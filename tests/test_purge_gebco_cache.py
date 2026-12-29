@@ -83,7 +83,8 @@ def test_dry_run_is_the_default_and_removes_nothing(root, run):
 
 
 @pytest.mark.parametrize("rest", ["/gebco", f"/gebco?{SECRET}", "/gebco/", "/gebco/openapi.json", "/gebco/swagger",
-                                  "/gebco?jsonsrc=" + "%7B" * 12000])
+                                  "/gebco?jsonsrc=" + "%7B" * 12000, "/gebco/swagger?x", "/gebco/openapi.json?x",
+                                  "/gebco?u=/../argo", "/gebco?u=%2F..%2Fargo&v=a/b?c", "/gebco?"])
 @pytest.mark.parametrize("host", [HOST37, HOST37 + ":443", HOST37.upper()])
 def test_old_gebco_responses_are_removed(root, run, host, rest):
     path = put(root, host + rest)
@@ -103,6 +104,31 @@ def test_everything_else_is_kept(root, run, key):
     code, count, _ = run(*APPLY)
     assert (code, count["candidates"], count["kept_other"], count["removed"]) == (0, "0", "1", "0")
     assert path.exists()
+
+
+@pytest.mark.parametrize("path", [
+    # NGINX normalises these before it chooses the API: other APIs answer them.
+    "/gebco/../argo", "/gebco/%2e%2e/argo", "/gebco/%2E%2E/argo", "/gebco/..%2fargo", "/gebco/./../argo",
+    "/gebco/swagger/../../argo", "/gebco/openapi.json/../../argo", "/gebco//../../argo", "/gebco/..",
+    # These reach GEBCO, or nothing, but are not written like an endpoint.
+    "/gebco/.", "/gebco//", "//gebco", "/%67ebco", "/argo/../gebco", "/gebco/swagger/", "/gebco/swagger/x",
+    "/gebco/openapi.json.bak", "/gebco/other", "/gebco%2Fswagger", "/gebco;x", "/gebco#x", "/gebco ", "/gebco\\..\\argo",
+])
+@pytest.mark.parametrize("query", ["", "?lon=1", "?u=/gebco"])
+def test_paths_that_are_not_written_like_an_endpoint_are_kept(root, run, path, query):
+    """Codex, review of PR 8: `/gebco/../argo` was removed as if it were GEBCO."""
+    kept = put(root, HOST37 + path + query)
+    code, count, _ = run(*APPLY)
+    assert (code, count["candidates"], count["kept_other"], count["removed"]) == (0, "0", "1", "0")
+    assert kept.exists()
+
+
+def test_paths_are_the_endpoints_of_the_api():
+    """A new endpoint must be added to the tool, or its old answers stay."""
+    import gebco_app
+
+    routes = {route.path.encode() for route in gebco_app.app.routes}
+    assert set(purge.PATHS) == {path for path in routes if path.startswith(b"/gebco")} | {b"/gebco/"}
 
 
 def test_targets_are_isolated(root, run):

@@ -314,34 +314,47 @@ On each VM, in the checkout `~/python/gebco`:
    git diff HEAD <target> -- pyproject.toml uv.lock
    ```
 
-   Only if nothing but the version of `gebco-api` itself differs may the
-   existing `.venv` be kept. Otherwise synchronise it as described under
-   "Build the environment" below.
+   They are unchanged only if nothing but the version of `gebco-api` itself
+   differs. **Do not run `uv sync` in the checkout yet**: it still holds the
+   old `uv.lock`, and its `.venv` is the one production is running on.
 3. **Try it beside production.** Export the target with `git archive` to a
-   temporary directory and run it with the root `.venv`, the VM's settings and
-   the production Zarr store on `127.0.0.1:18013`. Check it, then stop only
-   this process and remove only this directory.
+   temporary directory and run it there on `127.0.0.1:18013`, with the VM's
+   settings and the production Zarr store:
+
+   | Dependencies | Environment for the trial |
+   |---|---|
+   | unchanged | the existing root `.venv` |
+   | changed | a new `.venv` **inside the temporary directory**, built from the target's own `uv.lock` ("Build the environment" below) |
+
+   Check it, then stop only this process and remove only this directory.
 4. **Switch.** Bring `main` to the target with `git merge --ff-only <target>`,
    and restart only the PM2 application `gebco`. Other applications run under
    the same PM2. Do not run `pm2 update` or `pm2 save`.
+
+   If dependencies changed, the root `.venv` must be rebuilt after the merge
+   and before the start. Plan an interruption: stop `gebco`, build the
+   environment in the checkout, start `gebco`. (v0.5.8 did not need this, so
+   these steps have not been exercised yet.)
 5. **Verify** the commit (`git rev-parse HEAD`), the running process (cwd
    `~/python/gebco`, executable `./.venv/bin/gunicorn`) and the answers, first
    on `https://127.0.0.1:8013`, then through NGINX. Note the time at which the
    new version was confirmed.
 6. **Purge old responses** if answers changed; see below. Verify again.
 
-To roll back, check out the commit noted in step 1, compare dependencies the
-same way, restart `gebco`, verify, and purge again.
+To roll back, check out the commit noted in step 1, rebuild the `.venv` if
+dependencies differ, restart `gebco`, verify, and purge again.
 
 ### Purge old GEBCO responses
 
 NGINX keeps answers for 10 days in a directory shared with other APIs.
-`../scripts/purge_gebco_cache.py` removes only those of GEBCO on this VM's
-host, written before `--before`: the time noted in step 5, **per VM**, always
+`../scripts/purge_gebco_cache.py` removes only those of the GEBCO endpoints
+(`/gebco`, `/gebco/`, `/gebco/swagger`, `/gebco/openapi.json`, with any query)
+on this VM's host, written before `--before`: the time noted in step 5, **per VM**, always
 with its offset. If in doubt take a later time; a new answer that is removed is
 only fetched again. Start with a dry run, the default:
 
 ```bash
+cd ~/python/gebco
 sudo -u nginx /usr/bin/python3 -I -B - \
   --target vm37 \
   --before '<time>' \
@@ -389,15 +402,24 @@ Limits:
   first dry run that finds nothing after a busy day is suspicious.
 * Between the last check of a file and its removal NGINX may replace it. Then
   a new answer is lost and fetched again; other APIs are not affected.
-* Unusual spellings of an address (another port, `//gebco`, `/%67ebco`) are
-  kept, and only requests with the same spelling would get them.
+* The key holds the address as the client wrote it, but NGINX normalises it
+  before it chooses the API: `/gebco/../argo` is an answer of another API.
+  Every path not written exactly like an endpoint, and every other port, is
+  therefore kept. An old GEBCO answer under such an address (`//gebco`,
+  `/%67ebco`) stays, but only requests written the same way get it.
+* A new endpoint must be added to `PATHS` in the script; a test compares them
+  with the routes of the API.
 * With `proxy_cache_revalidate on`, NGINX renews the time of an old answer. If
   that is ever enabled, a cutoff by time is not enough.
 
 ### Build the environment
 
+This builds `.venv` in the **current directory** from the `uv.lock` there. For a
+trial with changed dependencies that is the temporary directory; for the switch
+it is the checkout, after the merge and with `gebco` stopped:
+
 ```bash
-cd ..
+cd ~/python/gebco
 "$HOME/.local/bin/uv" sync --frozen --python 3.11
 UV_BIN="$HOME/.local/bin/uv" ./scripts/install_polars_variant.sh auto
 ```

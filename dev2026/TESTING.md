@@ -1577,9 +1577,11 @@ operator removed all GEBCO responses older than the switch:
 | Skipped | 0 | 0 |
 | Checks repeated afterwards | 15 of 15 | 15 of 15 |
 
-The numbers are a record of that day, not values to expect again. Passwords
-were typed by the operator in a terminal and are not stored anywhere in this
-project; logins use SSH keys.
+The numbers are a record of that day, not values to expect again.
+
+SSH key authentication was used. Privileged cache maintenance was performed
+interactively by the operator. Plaintext credentials must not be stored in the
+project.
 
 ### O5. The cache tool (written after the deployment, not used in it)
 
@@ -1591,7 +1593,7 @@ uv run --frozen --group dev pytest tests/test_purge_gebco_cache.py
 uv run --frozen --group dev pytest tests/
 ```
 
-102 and 1,609 passed; 2 xfailed (known, Phase M) and 2 known FastAPI warnings.
+187 and 1,694 passed; 2 xfailed (known, Phase M) and 2 known FastAPI warnings.
 The other 1,507 are the tests of Phase N, unchanged. All cache tests use
 synthetic files in a temporary directory: dry run, confirmation, machine and
 time checks, other hosts and paths, misleading or damaged headers, links and
@@ -1600,13 +1602,36 @@ and the script on standard input. No query is printed.
 
 * The file layout was taken from the NGINX source (`ngx_http_cache.h` in
   1.14.1, 1.20.1, 1.26.2 and master, all format version 5) and the offsets
-  confirmed by compiling the structure. It was **not** tested on files written
-  by a real NGINX; the first dry run on a VM will show that.
-* 28 safety rules in the script were broken one at a time: the tests caught 25.
+  confirmed by compiling the structure.
+* 30 safety rules in the script were broken one at a time: the tests caught 27.
   The other 3 have a second check behind them (`O_NONBLOCK` after a file type
   check, a lower limit of the key length, the name of the first directory
   level).
 * It also ran on Python 3.9 of macOS.
+
+**Files written by a real NGINX.** Codex reviewed the first version (`06b052c`)
+with NGINX 1.30.9 in an isolated container, with the key and `levels=1:2` of
+production. All 11 headers were read correctly, `Vary`, dry run, cutoff and a
+second run were right, but **2 of the 7 files it removed belonged to another
+API**: `/gebco/../argo` and `/gebco/%2e%2e/argo`. The key holds the address as
+sent, while NGINX normalises it before it chooses the API, and the script
+accepted anything below `/gebco/`.
+
+It now accepts only the four endpoints, written exactly so. Checked again on
+macOS with the same NGINX version, without network, on 25 new cache files (22
+addresses, 3 of one `Vary` address and a query of 27,000 characters):
+
+| | `06b052c` | fixed |
+|---|---|---|
+| headers read | 25 of 25 | 25 of 25 |
+| removed | 18 | 12 |
+| of these, answered by another API | **5** | **0** |
+| removed by a second run | 0 | 0 |
+
+The 5 were `/gebco/../argo`, `/gebco/%2E%2E/argo`, `/gebco/..%2Fargo`,
+`/gebco/./../argo` and `/gebco/swagger/../../argo?x=1`. The sixth file now kept
+is `/gebco/other`, which is not an endpoint. These paths are regression tests;
+46 of the 187 tests fail with the first version.
 
 ### O6. Not done
 
